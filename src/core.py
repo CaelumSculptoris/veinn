@@ -1,5 +1,5 @@
+import binascii
 import json
-import math
 import hashlib
 import hmac
 import os
@@ -8,14 +8,104 @@ import numpy as np
 import time
 from typing import Optional
 from base64 import b64encode, b64decode
-from src.models import (VeinnParams, bcolors)
-from src.utils.keygen import (encaps, decaps)
+from src.models import (
+    VeinnParams, bcolors, CHAINING_MODES, FILE_TYPES, MIN_NONCE_LEN, MAX_NONCE_LEN,
+    MIN_SEED_LEN, MAX_SEED_LEN, MAX_VALIDITY_WINDOW
+)
+from src.utils.keygen import (kem_encapsulate, kem_decapsulate)
 from src.utils.encryption import (
-    key_from_seed, pad_iso7816, unpad_iso7816, bytes_to_block, block_to_bytes, permute_forward,
+    key_from_seed, pad_iso7816, unpad_iso7816, bytes_to_block, block_to_bytes, ciphertext_to_bytes, permute_forward, shake,
     permute_inverse, encrypt_blocks_cbc, encrypt_blocks_cfb, encrypt_blocks_ctr, 
-    decrypt_blocks_cbc, decrypt_blocks_cfb, decrypt_blocks_ctr
+    decrypt_blocks_cbc, decrypt_blocks_cfb, decrypt_blocks_ctr, check_int_range, validate_params
 )
 from src.utils.keystore import (retrieve_key_from_keystore)
+
+# -----------------------------
+# Input Validation
+# -----------------------------
+def validate_mode(mode: str) -> None:
+    """Reject unknown chaining modes, which would otherwise be treated as ECB."""
+    if mode not in CHAINING_MODES:
+        raise ValueError(f"{bcolors.FAIL}mode must be one of {', '.join(CHAINING_MODES)}, got {mode!r}{bcolors.ENDC}")
+
+def validate_file_type(file_type: str) -> None:
+    """Reject unknown file formats, which would otherwise write no ciphertext at all."""
+    if file_type not in FILE_TYPES:
+        raise ValueError(f"{bcolors.FAIL}file_type must be one of {', '.join(FILE_TYPES)}, got {file_type!r}{bcolors.ENDC}")
+
+def validate_seed(seed_input: str) -> None:
+    """Reject an empty seed, which would derive one fixed, publicly computable key."""
+    if not isinstance(seed_input, str) or not seed_input:
+        raise ValueError(f"{bcolors.FAIL}seed must not be empty{bcolors.ENDC}")
+
+def validate_nonce(nonce: Optional[bytes]) -> None:
+    """Check a caller-supplied nonce. None means one is generated."""
+    if nonce is not None and not MIN_NONCE_LEN <= len(nonce) <= MAX_NONCE_LEN:
+        raise ValueError(f"{bcolors.FAIL}nonce must be {MIN_NONCE_LEN} to {MAX_NONCE_LEN} bytes, got {len(nonce)}{bcolors.ENDC}")
+
+def parse_nonce(nonce_str: Optional[str]) -> Optional[bytes]:
+    """Decode a base64 nonce strictly: the default decoder silently skips invalid characters."""
+    if not nonce_str:
+        return None
+    try:
+        nonce = b64decode(nonce_str, validate=True)
+    except (binascii.Error, ValueError) as error:
+        raise ValueError(f"{bcolors.FAIL}nonce must be valid base64: {error}{bcolors.ENDC}") from error
+    validate_nonce(nonce)
+    return nonce
+
+def validate_ciphertext_blocks(blocks: list, vp: VeinnParams) -> None:
+    """Check that each block has n words in Z_q before any of them reach the cipher."""
+    for block in blocks:
+        if block.shape != (vp.n,):
+            raise ValueError(f"{bcolors.FAIL}Ciphertext block has shape {block.shape}, expected ({vp.n},){bcolors.ENDC}")
+        if block.min() < 0 or block.max() >= vp.q:
+            raise ValueError(f"{bcolors.FAIL}Ciphertext word is outside the range 0 to q - 1{bcolors.ENDC}")
+
+# -----------------------------
+# Authentication and Output
+# -----------------------------
+def compute_mac(secret: bytes, metadata: dict, kem_ciphertext: bytes, iv: bytes, timestamp: float, blocks: list) -> str:
+    """
+    Authenticate everything a decryption depends on.
+
+    Covers the cipher parameters, chaining mode, IV, exact timestamp, KEM ciphertext and
+    ciphertext blocks. The MAC key is derived with domain separation, so it differs from
+    the key material passed to key_from_seed.
+    """
+    header = json.dumps(
+        {"metadata": metadata, "iv": b64encode(iv).decode(), "timestamp": timestamp},
+        sort_keys=True, separators=(",", ":"),
+    ).encode()
+    mac = hmac.new(shake(32, secret, b"VEINN-MAC"), digestmod=hashlib.sha256)
+    # Length prefixes keep the boundaries between the variable-length fields unambiguous
+    for field in (header, kem_ciphertext):
+        mac.update(len(field).to_bytes(8, 'big'))
+        mac.update(field)
+    mac.update(ciphertext_to_bytes(blocks))
+    return mac.hexdigest()
+
+def verify_mac(expected: str, *mac_args) -> None:
+    """Check a MAC in constant time, before any field it covers is acted on."""
+    if not hmac.compare_digest(compute_mac(*mac_args), expected):
+        raise ValueError(f"{bcolors.FAIL}HMAC verification failed{bcolors.ENDC}")
+
+def write_plaintext(plaintext: bytes, out_path: str) -> dict:
+    """
+    Write the exact recovered bytes to out_path, so files of any type round-trip.
+
+    Returns:
+        dict: 'text' holds the decoded message, or None if the bytes are not UTF-8
+    """
+    with open(out_path, "wb") as f:
+        f.write(plaintext)
+    try:
+        text = plaintext.decode('utf-8')
+        print("Decrypted message:", text)
+    except UnicodeDecodeError:
+        text = None
+        print(f"Decrypted {len(plaintext)} bytes of binary data to {out_path}")
+    return {"text": text, "file": out_path}
 
 # -----------------------------
 # Encryption/Decryption
@@ -57,6 +147,7 @@ def veinn_from_seed(seed_input: str, vp: VeinnParams):
     - Deterministic key derivation: Same seed produces same key
     - Custom cipher: Non-standard construction
     """
+    validate_seed(seed_input)
     seed = seed_input.encode('utf-8')
     k = key_from_seed(seed, vp)  # Custom key derivation function
     print(f"Derived VEINN key with params: n={vp.n}, rounds={vp.rounds}, layers_per_round={vp.layers_per_round}, shuffle_stride={vp.shuffle_stride}, use_lwe={vp.use_lwe}")    
@@ -64,7 +155,7 @@ def veinn_from_seed(seed_input: str, vp: VeinnParams):
     
 def encrypt_with_pub(pubfile: str, file_type: str, message: Optional[str] = None, in_path: Optional[str] = None, vp: VeinnParams = VeinnParams(), seed_len: int = 32, nonce: Optional[bytes] = None, out_file: str = "enc_pub", mode: str = "cbc") -> str:
     """
-    Implements hybrid encryption using Kyber KEM + Veinn symmetric cipher.
+    Implements hybrid encryption using a lattice KEM (Kyber or VEINN Ring-LWE) + Veinn cipher.
     
     This follows the standard hybrid encryption pattern:
     1. Generate ephemeral symmetric key
@@ -92,10 +183,15 @@ def encrypt_with_pub(pubfile: str, file_type: str, message: Optional[str] = None
     - HMAC authentication: Ensures ciphertext integrity and authenticity
     - Ephemeral keys: Fresh symmetric key for each encryption
     """
+    validate_params(vp)
+    validate_mode(mode)
+    validate_file_type(file_type)
+    validate_nonce(nonce)
+    check_int_range("seed_len", seed_len, MIN_SEED_LEN, MAX_SEED_LEN)
+
     # Load recipient's public key
     with open(pubfile, "r") as f:
         pub = json.load(f)
-    ek = bytes(pub["ek"])  # Encapsulation key
 
     # Prepare message data
     if in_path:
@@ -113,9 +209,9 @@ def encrypt_with_pub(pubfile: str, file_type: str, message: Optional[str] = None
     # Generate random nonce if not provided
     nonce = nonce or secrets.token_bytes(16)
     
-    # Kyber KEM: Encapsulate ephemeral symmetric key
+    # Encapsulate ephemeral symmetric key using the KEM the public key belongs to
     # This is the "KEM" part of hybrid encryption
-    ephemeral_seed, ct = encaps(ek)
+    ephemeral_seed, ct = kem_encapsulate(pub)
 
     # Derive Veinn symmetric key from ephemeral seed
     # This connects the KEM output to symmetric encryption
@@ -145,6 +241,8 @@ def encrypt_with_pub(pubfile: str, file_type: str, message: Optional[str] = None
         "layers_per_round": vp.layers_per_round,
         "shuffle_stride": vp.shuffle_stride,
         "use_lwe": vp.use_lwe,
+        "q": vp.q,
+        "kem": pub.get("kem", "kyber"),
         "chaining_mode": mode,  # Store the chaining mode
         "bytes_per_number": vp.n * 2
     }
@@ -152,20 +250,15 @@ def encrypt_with_pub(pubfile: str, file_type: str, message: Optional[str] = None
     # Add timestamp for replay attack prevention
     timestamp = time.time()
     
-    # Create authenticated message for HMAC
-    # Includes: KEM ciphertext + symmetric ciphertext + timestamp
-    msg_for_hmac = ct + b"".join(block_to_bytes(b) for b in enc_blocks) + math.floor(timestamp).to_bytes(8, 'big')
-    
-    # HMAC for authentication using ephemeral seed as key
-    # Provides integrity and authenticity of the entire ciphertext
-    hmac_value = hmac.new(ephemeral_seed, msg_for_hmac, hashlib.sha256).hexdigest()
+    # Authenticate the parameters, IV, timestamp, KEM ciphertext and ciphertext
+    hmac_value = compute_mac(ephemeral_seed, metadata, ct, nonce, timestamp, enc_blocks)
     
     # Write ciphertext with metadata
     out_file = out_file + "." + file_type
     write_ciphertext_with_iv(out_file, file_type, enc_blocks, metadata, ct, hmac_value, nonce, timestamp)
     return out_file
 
-def decrypt_with_priv(keystore: Optional[str], privfile: Optional[str], encfile: str, passphrase: Optional[str], key_name: Optional[str], file_type: str, validity_window: int):
+def decrypt_with_priv(keystore: Optional[str], privfile: Optional[str], encfile: str, passphrase: Optional[str], key_name: Optional[str], file_type: str, validity_window: int, out_path: str = "decrypted.txt"):
     """
     Decrypts hybrid-encrypted ciphertext using private key.
     
@@ -185,6 +278,7 @@ def decrypt_with_priv(keystore: Optional[str], privfile: Optional[str], encfile:
         key_name (str, optional): Key name in keystore
         file_type (str): Ciphertext format (json/bin)
         validity_window (int): Maximum message age in seconds
+        out_path (str): File to write the recovered bytes to
     
     Cryptographic principles:
     - Hybrid decryption: Reverses KEM + DEM process
@@ -193,6 +287,9 @@ def decrypt_with_priv(keystore: Optional[str], privfile: Optional[str], encfile:
     - Timestamp validation: Prevents replay attacks
     - Authenticated decryption: Verify then decrypt pattern
     """
+    validate_file_type(file_type)
+    check_int_range("validity_window", validity_window, 1, MAX_VALIDITY_WINDOW)
+
     # Load private key from keystore or file
     if keystore and passphrase and key_name:
         privkey = retrieve_key_from_keystore(passphrase, key_name, keystore)
@@ -200,11 +297,13 @@ def decrypt_with_priv(keystore: Optional[str], privfile: Optional[str], encfile:
         with open(privfile, "r") as f:
             privkey = json.load(f)
     
-    dk = bytes(privkey["dk"])  # Decapsulation key
-    
     # Read ciphertext components
     metadata, enc_seed_bytes, enc_blocks, hmac_value, iv, timestamp, nonce = read_ciphertext_with_iv(encfile, file_type)
     
+    # The private key decides which KEM runs, so a file cannot select a different one
+    if metadata.get("kem", "kyber") != privkey.get("kem", "kyber"):
+        raise ValueError(f"{bcolors.FAIL}Ciphertext used the {metadata.get('kem', 'kyber')} KEM, but this private key is for {privkey.get('kem', 'kyber')}{bcolors.ENDC}")
+
     # Type verification for security
     assert isinstance(enc_seed_bytes, bytes), "Encrypted seed must be bytes"
     if nonce is not None:
@@ -214,17 +313,12 @@ def decrypt_with_priv(keystore: Optional[str], privfile: Optional[str], encfile:
     if not validate_timestamp(timestamp, validity_window):
         raise ValueError(f"{bcolors.FAIL}Timestamp outside validity window{bcolors.ENDC}")
     
-    # Kyber KEM: Decapsulate ephemeral symmetric key
+    # Decapsulate ephemeral symmetric key
     # This recovers the symmetric key used for message encryption
-    ephemeral_seed = decaps(dk, enc_seed_bytes)
+    ephemeral_seed = kem_decapsulate(privkey, enc_seed_bytes)
     
-    # Reconstruct authenticated message for HMAC verification
-    msg_for_hmac = enc_seed_bytes + b"".join(block_to_bytes(b) for b in enc_blocks) + math.floor(timestamp).to_bytes(8, 'big')
-    
-    # HMAC verification: ensures ciphertext integrity and authenticity
-    # Uses constant-time comparison to prevent timing attacks
-    if not hmac.compare_digest(hmac.new(ephemeral_seed, msg_for_hmac, hashlib.sha256).hexdigest(), hmac_value):
-        raise ValueError(f"{bcolors.FAIL}HMAC verification failed{bcolors.ENDC}")
+    # HMAC verification: nothing in the file is trusted until this passes
+    verify_mac(hmac_value, ephemeral_seed, metadata, enc_seed_bytes, iv, timestamp, enc_blocks)
     
     # Reconstruct Veinn parameters from metadata
     vp = VeinnParams(
@@ -232,14 +326,18 @@ def decrypt_with_priv(keystore: Optional[str], privfile: Optional[str], encfile:
         rounds=metadata["rounds"],
         layers_per_round=metadata["layers_per_round"],
         shuffle_stride=metadata["shuffle_stride"],
-        use_lwe=metadata["use_lwe"]
+        use_lwe=metadata["use_lwe"],
+        q=metadata["q"]
     )
+    validate_params(vp)
+    validate_ciphertext_blocks(enc_blocks, vp)
     
     # Derive same symmetric key from ephemeral seed
     k = key_from_seed(ephemeral_seed, vp)
     
     # Decrypt using appropriate chaining mode
     chaining_mode = metadata.get("chaining_mode", "ecb")  # Default to ECB for backwards compatibility
+    validate_mode(chaining_mode)
     
     if chaining_mode == "cbc":
         dec_blocks = decrypt_blocks_cbc(enc_blocks, k, iv, vp)
@@ -257,31 +355,18 @@ def decrypt_with_priv(keystore: Optional[str], privfile: Optional[str], encfile:
     # Remove ISO 7816-4 padding to recover original message
     dec_bytes = unpad_iso7816(dec_bytes)
     
-    plaintext = dec_bytes.decode('utf-8')
-    print("Decrypted message:", plaintext)
-
-    with open("decrypted.txt", "w") as f:
-            json.dump(plaintext, f)
-    return {"text": plaintext, "file": "decrypted.txt"}
+    return write_plaintext(dec_bytes, out_path)
 
 def encrypt_with_public_veinn(seed_input: str, file_type: str, message: Optional[str] = None, in_path: Optional[str] = None, vp: VeinnParams = VeinnParams(), out_file: str = "enc_pub_veinn.json", bytes_per_number: Optional[int] = None, nonce: Optional[bytes] = None, mode: str = "cbc") -> str:
     """
-    Deterministic encryption using publicly shared VEINN seed.
-    
-    Unlike hybrid encryption, this uses a publicly known seed for deterministic encryption:
-    - Same seed always produces same ciphertext (deterministic encryption)
-    - No key exchange needed - seed can be shared publicly
-    - Provides confidentiality but not semantic security
-    - Suitable for deduplication scenarios or when determinism is desired
-    
-    Security model:
-    - Assumes seed is known to all authorized parties
-    - Security relies on VEINN construction strength
-    - Does not provide semantic security (same plaintext = same ciphertext)
-    - Includes HMAC and timestamp for authenticity and replay protection
-    
-    Args:
-        seed_input: Publicly shared seed string
+    Symmetric encryption using a seed shared between the parties.
+
+    Anyone holding the seed can decrypt, so it must be kept secret and is never written
+    to the output files. A fresh random nonce makes each encryption of the same message
+    different, unless the caller supplies one.
+
+        Args:
+        seed_input: Secret seed string shared with the recipient
         file_type: Output format ("json" or "bin")
         message: Text message to encrypt (optional)
         in_path: Input file path (alternative to message)
@@ -294,6 +379,12 @@ def encrypt_with_public_veinn(seed_input: str, file_type: str, message: Optional
     Returns:
         Path to generated ciphertext file
     """
+    validate_params(vp)
+    validate_seed(seed_input)
+    validate_mode(mode)
+    validate_file_type(file_type)
+    validate_nonce(nonce)
+
     # Convert seed to bytes for key derivation
     seed = seed_input.encode('utf-8')
     k = key_from_seed(seed, vp)
@@ -335,27 +426,28 @@ def encrypt_with_public_veinn(seed_input: str, file_type: str, message: Optional
         "layers_per_round": vp.layers_per_round,
         "shuffle_stride": vp.shuffle_stride,
         "use_lwe": vp.use_lwe,
+        "q": vp.q,
         "chaining_mode": mode  # Store the chaining mode
     }        
    
     # Add authenticity and replay protection
     timestamp = time.time()
-    msg_for_hmac = b"".join(block_to_bytes(b) for b in enc_blocks) + math.floor(timestamp).to_bytes(8, 'big')
-    hmac_value = hmac.new(seed, msg_for_hmac, hashlib.sha256).hexdigest()
+    hmac_value = compute_mac(seed, metadata, b"", nonce, timestamp, enc_blocks)
     
     # Write encrypted data
     out_file = out_file + "." + file_type
-    write_ciphertext_with_iv(out_file, file_type, enc_blocks, metadata, seed, hmac_value, nonce, timestamp)
+    # The seed is the secret here, so it must never be written alongside the ciphertext
+    write_ciphertext_with_iv(out_file, file_type, enc_blocks, metadata, b"", hmac_value, nonce, timestamp)
     print(f"Encrypted to {out_file}")
     return out_file
 
-def decrypt_with_public_veinn(seed_input: str, file_type: str, enc_file: str, validity_window: int):
+def decrypt_with_public_veinn(seed_input: str, file_type: str, enc_file: str, validity_window: int, out_path: str = "decrypted.txt"):
     """
-    Deterministic decryption using publicly shared VEINN seed.
+    Decryption using a shared secret seed.
     
-    Reverses deterministic encryption process:
+    Reverses the encryption process:
     1. Read encrypted data and validate timestamp
-    2. Derive VEINN key from public seed
+    2. Derive VEINN key from the shared seed
     3. Verify HMAC authenticity tag
     4. Decrypt blocks using derived key
     5. Remove padding and output plaintext
@@ -363,11 +455,16 @@ def decrypt_with_public_veinn(seed_input: str, file_type: str, enc_file: str, va
     Security validations match encryption function for consistency.
     
     Args:
-        seed_input: Same public seed used for encryption
+        seed_input: Same secret seed used for encryption
         file_type: Input file format
         enc_file: Encrypted file path
         validity_window: Timestamp validity window in seconds
+        out_path: File to write the recovered bytes to
     """
+    validate_seed(seed_input)
+    validate_file_type(file_type)
+    check_int_range("validity_window", validity_window, 1, MAX_VALIDITY_WINDOW)
+
     seed = seed_input.encode('utf-8')
     
     # Read encrypted data
@@ -378,9 +475,7 @@ def decrypt_with_public_veinn(seed_input: str, file_type: str, enc_file: str, va
         raise ValueError(f"{bcolors.FAIL}Timestamp outside validity window{bcolors.ENDC}")
     
     # HMAC verification (authenticity check)
-    msg_for_hmac = b"".join(block_to_bytes(b) for b in enc_blocks) + math.floor(timestamp).to_bytes(8, 'big')
-    if not hmac.compare_digest(hmac.new(seed, msg_for_hmac, hashlib.sha256).hexdigest(), hmac_value):
-        raise ValueError(f"{bcolors.FAIL}HMAC verification failed{bcolors.ENDC}")
+    verify_mac(hmac_value, seed, metadata, b"", iv, timestamp, enc_blocks)
     
     # Reconstruct VEINN parameters and key
     vp = VeinnParams(
@@ -388,13 +483,17 @@ def decrypt_with_public_veinn(seed_input: str, file_type: str, enc_file: str, va
         rounds=metadata["rounds"],
         layers_per_round=metadata["layers_per_round"],
         shuffle_stride=metadata["shuffle_stride"],
-        use_lwe=metadata["use_lwe"]
+        use_lwe=metadata["use_lwe"],
+        q=metadata["q"]
     )
+    validate_params(vp)
+    validate_ciphertext_blocks(enc_blocks, vp)
 
     k = key_from_seed(seed, vp)
     
     # Decrypt using appropriate chaining mode
     chaining_mode = metadata.get("chaining_mode", "ecb")  # Default to ECB for backwards compatibility
+    validate_mode(chaining_mode)
     
     if chaining_mode == "cbc":
         dec_blocks = decrypt_blocks_cbc(enc_blocks, k, iv, vp)
@@ -410,11 +509,7 @@ def decrypt_with_public_veinn(seed_input: str, file_type: str, enc_file: str, va
     
     # Remove padding and display result
     dec_bytes = unpad_iso7816(dec_bytes)
-    plaintext = dec_bytes.decode('utf-8')
-    print("Decrypted message:", plaintext)
-    with open("decrypted.txt", "w") as f:
-        json.dump(plaintext, f)
-    return {"text": plaintext, "file": "decrypted.txt"}
+    return write_plaintext(dec_bytes, out_path)
 
 def write_ciphertext_with_iv(path: str, file_type: str, encrypted_blocks: list, metadata: dict, 
                             enc_seed_bytes: bytes, hmac_value: str, iv: bytes, timestamp: float):

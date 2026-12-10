@@ -147,3 +147,40 @@ def retrieve_key_from_keystore(passphrase: str, key_name: str, keystore_file: st
         return json.loads(decrypted_key.decode())
     except Exception:
         raise ValueError(f"{bcolors.FAIL}Failed to decrypt key. Wrong passphrase?{bcolors.ENDC}")
+
+def load_or_create_seed(passphrase: str, key_name: str, keystore_file: str) -> str:
+    """
+    Fetch a named seed from the keystore, generating a random one on first use.
+
+    Args:
+        passphrase: Keystore passphrase
+        key_name: Name of the seed entry
+        keystore_file: Path to an existing keystore
+
+    Returns:
+        The seed string
+
+    Raises:
+        ValueError: If the entry is not usable as a seed
+    """
+    keystore, _ = load_keystore(passphrase, keystore_file)
+    if key_name not in keystore["keys"]:
+        seed = secrets.token_urlsafe(48)
+        store_key_in_keystore(passphrase, key_name, {"seed": seed}, keystore_file)
+        return seed
+    return retrieve_seed(passphrase, key_name, keystore_file)
+
+def retrieve_seed(passphrase: str, key_name: str, keystore_file: str) -> str:
+    """
+    Fetch an existing seed from the keystore.
+
+    Raises:
+        ValueError: If the entry is missing, holds a different kind of key, or holds a
+            seed equal to its own name, which earlier versions stored by mistake
+    """
+    entry = retrieve_key_from_keystore(passphrase, key_name, keystore_file)
+    if "seed" not in entry:
+        raise ValueError(f"{bcolors.FAIL}Keystore entry {key_name} is not a seed{bcolors.ENDC}")
+    if entry["seed"] == key_name:
+        raise ValueError(f"{bcolors.FAIL}Keystore entry {key_name} uses its own name as the seed, so it is not secret. Use a new name to generate a random seed{bcolors.ENDC}")
+    return entry["seed"]

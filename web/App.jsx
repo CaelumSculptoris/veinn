@@ -2,9 +2,9 @@ import React, { useEffect, useState } from "react";
 
 const INITIAL = {
   seed: "veinn-demo-seed", message: "", in_path: "", pubfile: "public_key.json",
-  out_file: "enc_pub_veinn", file_type: "json", n: 512, rounds: 15,
+  out_file: "enc_pub_veinn", file_type: "json", kem: "kyber", n: 2048, rounds: 15,
   layers_per_round: 15, shuffle_stride: 15, q: 2013265921, seed_len: 32,
-  mode: "cbc", nonce: "", use_lwe: true, enc_file: "enc_pub_veinn.json",
+  mode: "cbc", nonce: "", enc_file: "enc_pub_veinn.json",
   validity_window: 3600, privfile: "private_key.json", keystore: "keystore.json",
   passphrase: "", key_name: "", store_private: false,
 };
@@ -19,7 +19,7 @@ const OPERATIONS = {
     ["decrypt_private", "Private key", "Open an artifact with a private key or keystore.", "Private material"],
   ],
   utility: [
-    ["generate_keypair", "Generate keypair", "Create a Kyber public/private keypair.", "Utility"],
+    ["generate_keypair", "Generate keypair", "Create a lattice KEM public/private keypair.", "Utility"],
     ["create_keystore", "Create keystore", "Create an encrypted container for private keys.", "Utility"],
     ["derive_veinn", "Derive VEINN key", "Generate a deterministic public vector from a seed.", "Utility"],
   ],
@@ -164,18 +164,17 @@ export default function App() {
           {(operation === "decrypt_veinn" || isPrivate) && <Field label="Encrypted file" name="enc_file" value={form.enc_file} onChange={update} />}
           {isPrivate && <><Field label="Private key file" name="privfile" value={form.privfile} onChange={update} /><Field label="Keystore (optional)" name="keystore" value={form.keystore} onChange={update} /><Field label="Key name (optional)" name="key_name" value={form.key_name} onChange={update} /><Field label="Passphrase (optional)" name="passphrase" type="password" value={form.passphrase} onChange={update} /></>}
         </div>}
-        {isKeypair && <div className="form-section"><div className="section-title"><span>Key destination</span><small>* REQUIRED</small></div><Field label="Public key file" name="pubfile" value={form.pubfile} onChange={update} /><label className="choice-row"><input type="checkbox" name="store_private" checked={form.store_private} onChange={update} /><span>Store private key in encrypted keystore</span></label>{form.store_private ? <><Field label="Keystore file" name="keystore" value={form.keystore} onChange={update} /><Field label="Key name" name="key_name" value={form.key_name} onChange={update} /><Field label="Passphrase" name="passphrase" type="password" value={form.passphrase} onChange={update} /></> : <Field label="Private key file" name="privfile" value={form.privfile} onChange={update} />}</div>}
+        {isKeypair && <div className="form-section"><div className="section-title"><span>Key destination</span><small>* REQUIRED</small></div><SelectField label="KEM" name="kem" value={form.kem} onChange={update}><option value="kyber">Kyber (ML-KEM-768)</option><option value="veinn">VEINN Ring-LWE (uses N and Q)</option></SelectField><Field label="Public key file" name="pubfile" value={form.pubfile} onChange={update} /><label className="choice-row"><input type="checkbox" name="store_private" checked={form.store_private} onChange={update} /><span>Store private key in encrypted keystore</span></label>{form.store_private ? <><Field label="Keystore file" name="keystore" value={form.keystore} onChange={update} /><Field label="Key name" name="key_name" value={form.key_name} onChange={update} /><Field label="Passphrase" name="passphrase" type="password" value={form.passphrase} onChange={update} /></> : <Field label="Private key file" name="privfile" value={form.privfile} onChange={update} />}</div>}
         {isKeystore && <div className="form-section"><div className="section-title"><span>Keystore details</span><small>* REQUIRED</small></div><Field label="Keystore file" name="keystore" value={form.keystore} onChange={update} /><Field label="Passphrase" name="passphrase" type="password" value={form.passphrase} onChange={update} /></div>}
         <button type="button" className="advanced-button" onClick={() => setAdvanced(!advanced)}>{advanced ? "Hide" : "Show"} advanced parameters <span>{advanced ? "−" : "+"}</span></button>
         {advanced && <div className="advanced-grid">
-          <RangeField label="Vector size (N)" name="n" value={form.n} onChange={update} min={8} max={2048} step={8} />
+          <SelectField label="Vector size (N)" name="n" value={form.n} onChange={update}>{[8, 16, 32, 64, 128, 256, 512, 1024, 2048].map((item) => <option key={item} value={item}>{item}</option>)}</SelectField>
           <RangeField label="Rounds" name="rounds" value={form.rounds} onChange={update} min={1} max={64} />
           <RangeField label="Layers / round" name="layers_per_round" value={form.layers_per_round} onChange={update} min={1} max={64} />
           <RangeField label="Shuffle stride" name="shuffle_stride" value={form.shuffle_stride} onChange={update} min={1} max={127} />
           <Field label="Prime modulus (Q)" name="q" type="number" value={form.q} onChange={update} />
           <SelectField label="Chaining" name="mode" value={form.mode} onChange={update}>{["cbc", "ctr", "cfb", "ecb"].map((item) => <option key={item} value={item}>{item.toUpperCase()}</option>)}</SelectField>
           <SelectField label="File format" name="file_type" value={form.file_type} onChange={update}><option value="json">JSON</option><option value="bin">Binary</option></SelectField>
-          <label className="choice-row"><input type="checkbox" name="use_lwe" checked={form.use_lwe} onChange={update} /><span>Use LWE PRF</span></label>
         </div>}
         {error && <div className="error-box"><strong>Operation failed</strong><span>{error}</span></div>}
         <button className="primary-button" type="submit" disabled={busy}>{busy ? "Running operation…" : "Run operation"}<span>→</span></button>

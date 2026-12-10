@@ -16,10 +16,11 @@ from src.core import (
     decrypt_with_public_veinn,
     encrypt_with_pub,
     encrypt_with_public_veinn,
+    parse_nonce,
     veinn_from_seed,
 )
 from src.models import VeinnParams
-from src.utils.keygen import generate_keypair
+from src.utils.keygen import generate_keypair, public_key_file
 from src.utils.keystore import create_keystore, store_key_in_keystore
 
 ROOT = Path(__file__).resolve().parent
@@ -32,16 +33,16 @@ def _params(payload: dict) -> VeinnParams:
         rounds=int(payload["rounds"]),
         layers_per_round=int(payload["layers_per_round"]),
         shuffle_stride=int(payload["shuffle_stride"]),
-        use_lwe=bool(payload["use_lwe"]),
         q=int(payload["q"]),
     )
 
 
 def _optional_nonce(payload: dict) -> bytes | None:
-    from base64 import b64decode
+    return parse_nonce(str(payload.get("nonce", "")).strip())
 
-    value = str(payload.get("nonce", "")).strip()
-    return b64decode(value) if value else None
+
+def _display_text(result: dict) -> str:
+    return result["text"] if result["text"] is not None else f"Binary data saved to {result['file']}"
 
 
 def run_operation(payload: dict) -> dict:
@@ -79,7 +80,7 @@ def run_operation(payload: dict) -> dict:
             enc_file=str(payload["enc_file"]),
             validity_window=int(payload["validity_window"]),
         )
-        return {"message": "VEINN decryption complete.", "output": result["file"], "plaintext": result["text"]}
+        return {"message": "VEINN decryption complete.", "output": result["file"], "plaintext": _display_text(result)}
     if operation == "decrypt_private":
         result = decrypt_with_priv(
             keystore=payload.get("keystore") or None,
@@ -90,16 +91,17 @@ def run_operation(payload: dict) -> dict:
             file_type=file_type,
             validity_window=int(payload["validity_window"]),
         )
-        return {"message": "Private-key decryption complete.", "output": result["file"], "plaintext": result["text"]}
+        return {"message": "Private-key decryption complete.", "output": result["file"], "plaintext": _display_text(result)}
     if operation == "create_keystore":
         create_keystore(str(payload["passphrase"]), str(payload.get("keystore") or "keystore.json"))
         return {"message": "Encrypted keystore created.", "output": str(payload.get("keystore") or "keystore.json")}
     if operation == "generate_keypair":
-        keypair = generate_keypair()
+        kem = str(payload.get("kem", "kyber"))
+        keypair = generate_keypair(kem, int(payload["n"]), int(payload["q"])) if kem == "veinn" else generate_keypair(kem)
         pubfile = str(payload.get("pubfile") or "public_key.json")
         privfile = str(payload.get("privfile") or "private_key.json")
         with open(pubfile, "w") as file:
-            json.dump({"ek": keypair["ek"]}, file)
+            json.dump(public_key_file(keypair), file)
         if payload.get("store_private") and payload.get("passphrase") and payload.get("key_name"):
             keystore = str(payload.get("keystore") or "keystore.json")
             store_key_in_keystore(str(payload["passphrase"]), str(payload["key_name"]), keypair, keystore)
@@ -115,7 +117,7 @@ def run_operation(payload: dict) -> dict:
 
 def run_self_test() -> dict:
     checks = []
-    derived = veinn_from_seed("startup-self-test", VeinnParams(n=64, rounds=1, layers_per_round=1, shuffle_stride=1))
+    derived = veinn_from_seed("startup-self-test", VeinnParams(n=64, rounds=1, layers_per_round=2, shuffle_stride=3))
     checks.append({"name": "VEINN key derivation", "passed": bool(derived)})
     with tempfile.TemporaryDirectory(prefix="veinn-self-test-") as directory:
         keystore = os.path.join(directory, "keystore.json")

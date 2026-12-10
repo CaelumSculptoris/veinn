@@ -21,7 +21,9 @@ or thousands of elements) and transforms them through a sequence of
 
 ## Features
 
-- 🔒 **Large block size**: typical instance uses `n = 512` words (~4 KB state).
+- 🔒 **Large block size**: the default is `n = 2048` words.
+- 🧱 **Lattice-based**: coupling layers use a keyed Ring-LWR round function, key material comes from a Ring-LWE PRF, and `n` must be a power of two so `x^n + 1` is cyclotomic.
+- 🔑 **Choice of lattice KEM**: Kyber (ML-KEM-768, the default) or the VEINN Ring-LWE KEM.
 - 🔄 **Invertible layers**: every round is invertible by design.
 - 🧮 **Algebraic S-boxes**: nonlinear layer using modular inverse in a finite field.
 - ⚡ **Fast mixing**: intra-block diffusion via NTT convolution.
@@ -172,6 +174,42 @@ source bin/activate
 pip install -r requirements.txt
 python3 -m src.main
 ```
+
+### CLI parameters
+
+```bash
+# Public-key encryption (add --kem veinn to use the Ring-LWE KEM)
+python3 -m src.main generate_keypair
+python3 -m src.main public_encrypt --message "hello" --out_file msg
+python3 -m src.main public_decrypt --encfile msg.json
+
+# Shared secret seed, given directly or held in a keystore
+python3 -m src.main veinn_encrypt --seed "$SEED" --in_path photo.jpg --file_type bin --out_file photo
+python3 -m src.main veinn_decrypt --seed "$SEED" --encfile photo.bin --file_type bin --out_path photo.jpg
+```
+
+Decrypted output is written byte for byte to `--out_path` (default `decrypted.txt`).
+
+Every value is checked before any work starts. Unknown options are errors.
+
+| Option | Accepted values | Default |
+|---|---|---|
+| `--n` | Power of two, 8 to 32768 | 2048 |
+| `--rounds` | 1 to 256 | 15 |
+| `--layers_per_round` | 1 to 256; `rounds * layers_per_round` must be at least 2 | 15 |
+| `--shuffle_stride` | Odd, up to 32768, not 1 mod `n` | 15 |
+| `--q` | Prime, 65537 to 3037000493 | 2013265921 |
+| `--seed_len` | 32 to 1024 bytes | 32 |
+| `--nonce` | Base64 of 16 to 1024 bytes | Random |
+| `--mode` | `cbc`, `ctr`, `cfb`, `ecb` | `cbc` |
+| `--file_type` | `json`, `bin` | `json` |
+| `--validity_window` | 1 second to 10 years | 3600 |
+
+`generate_keypair --kem veinn` creates a Ring-LWE key, optionally with `--n` and `--q`. The
+key file records its KEM, so `public_encrypt` and `public_decrypt` pick it up automatically.
+
+Run the tests with `python -m unittest discover tests`. Set `VEINN_SLOW_TESTS=1` to add
+the full-size sweep (`n` up to 2048, up to 30 rounds and 30 layers), which takes a while.
 
 ### Browser dashboard
 

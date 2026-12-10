@@ -1,22 +1,35 @@
+import hmac
 import json
+import math
 import secrets
 import numpy as np
 from typing import Optional
 from base64 import b64encode, b64decode
 from kyber_py.ml_kem import ML_KEM_768  # Using ML_KEM_768 for ~128-bit security
 
-from src.models import (VeinnParams)
+from src.models import (VeinnParams, KEMS)
 from src.utils.encryption import (
     shake, derive_u16, ring_convolution, key_from_seed, permute_forward, permute_inverse,
-    pad_iso7816, unpad_iso7816, block_to_bytes, bytes_to_block 
+    pad_iso7816, unpad_iso7816, block_to_bytes, bytes_to_block, validate_params
 )
 
-def generate_keypair(keypair: str = "kyber") -> dict:
+def generate_keypair(keypair: str = "kyber", n: Optional[int] = None, q: Optional[int] = None) -> dict:
+    """
+    Generate a keypair for the chosen KEM.
+
+    Args:
+        keypair: "kyber" or "veinn"
+        n, q: Ring parameters for the VEINN KEM. Kyber's are fixed, so it rejects them.
+    """
     match keypair:
         case "kyber":
+            if n is not None or q is not None:
+                raise ValueError("n and q apply only to the veinn KEM: Kyber's parameters are fixed")
             return generate_kyber_keypair()
         case "veinn":
-            return generate_veinn_keypair()
+            return generate_veinn_keypair(VeinnParams.n if n is None else n, VeinnParams.q if q is None else q)
+        case _:
+            raise ValueError(f"KEM must be one of {', '.join(KEMS)}, got {keypair!r}")
 
 def generate_kyber_keypair() -> dict:
     """
@@ -40,28 +53,26 @@ def generate_kyber_keypair() -> dict:
     # Convert to lists for JSON serialization (binary data -> list of integers)
     return {"ek": list(ek), "dk": list(dk)}
 
-def generate_veinn_keypair(vp: VeinnParams = VeinnParams()) -> dict:
+def generate_veinn_keypair(n: int = VeinnParams.n, q: int = VeinnParams.q) -> dict:
     """
-    Generates a Veinn symmetric key pair using custom parameters.
-    
-    Veinn appears to be a custom symmetric encryption scheme based on
-    permutation networks, mimicking the format of asymmetric keypairs.
-    
+    Generate a Ring-LWE keypair for the VEINN KEM.
+
+    The key records its ring parameters, which are independent of the parameters the
+    sender later picks for the block cipher.
+
     Args:
-        vp (VeinnParams): Parameters for Veinn key generation
-    
+        n: Ring dimension
+        q: Modulus
+
     Returns:
-        dict: Key pair in Kyber-compatible format
-    
-    Cryptographic principles:
-    - Custom KEM design: Non-standard construction
-    - Permutation-based cryptography: Uses shuffling and permutations for security
+        dict: Key pair with 'kem', 'params', 'ek' and 'dk' entries, ready for JSON
     """
-    # Generate Veinn keypair using custom algorithm
-    pk, sk = veinn_kem_keygen(vp)
-    
-    # Mimic Kyber format for compatibility
-    return {"ek": pk, "dk": sk}
+    pk, sk = veinn_kem_keygen(kem_params(n, q))
+    return {"kem": "veinn", "params": {"n": n, "q": q}, "ek": pk, "dk": sk}
+
+def public_key_file(keypair: dict) -> dict:
+    """Return the part of a keypair that is safe to publish."""
+    return {name: value for name, value in keypair.items() if name != "dk"}
 
 # -----------------------------
 # Sampling Helpers (for LWE noise generation)
@@ -85,14 +96,95 @@ def sample_small_det(size: int, vp: VeinnParams, rand_seed: bytes, tag: bytes) -
         Array of small integers (LWE error terms)
     """
     raw = shake(size, rand_seed, tag)
-    e = np.frombuffer(raw, dtype=np.uint8)[:size]
+    # Widen before subtracting: in uint8, values below 4 would wrap to 252..255
+    e = np.frombuffer(raw, dtype=np.uint8)[:size].astype(np.int64)
     # Map to [-4, 4] range (approximates small Gaussian)
-    e = ((e % 9) - 4).astype(np.int64) % vp.q
+    e = ((e % 9) - 4) % vp.q
     return e
 
 # -----------------------------
 # VEINN PKE (IND-CPA Public Key Encryption)
 # -----------------------------
+# The mask v has 9 possible values per coefficient ([-4, 4]). c1 carries it scaled up
+# by delta = q // 9, leaving room for the Ring-LWE noise e*r + e1 - e0*s, which rounding
+# removes on decryption. The noise is around 10*sqrt(n), far below delta/2 for valid q.
+# Ring-LWE hides v, and c2 is masked by a uniform pad hashed from v, since v itself has
+# coefficients too small to hide anything.
+MASK_SYMBOLS = 9
+KEM_MIN_N = 32  # Smallest power of two whose block holds a padded 32-byte KEM message
+KEM_RECOMMENDED_N = 2048  # Below this, q around 2^31 falls short of 128-bit Ring-LWE estimates
+
+# The PKE's inner permutation uses a public seed, so it adds no secrecy and stays minimal.
+KEM_ROUNDS = 1
+KEM_LAYERS_PER_ROUND = 2
+KEM_SHUFFLE_STRIDE = 15
+
+# Standard deviation of the decryption noise e*r + e1 - e0*s is about sigma^2 * sqrt(2n)
+# with sigma^2 = 20/3 for samples in [-4, 4]. Requiring delta/2 to be this many standard
+# deviations makes a failure negligible, since FO-style KEMs depend on it.
+KEM_NOISE_MARGIN = 14
+
+def kem_params(n: int, q: int) -> VeinnParams:
+    """Build and check the parameters for a VEINN KEM key."""
+    vp = VeinnParams(n=n, rounds=KEM_ROUNDS, layers_per_round=KEM_LAYERS_PER_ROUND, shuffle_stride=KEM_SHUFFLE_STRIDE, q=q)
+    validate_params(vp)
+    if n < KEM_MIN_N:
+        raise ValueError(f"The KEM's 32-byte message needs n >= {KEM_MIN_N}, got n={n}")
+    noise = (20 / 3) * math.sqrt(2 * n)
+    if (q // MASK_SYMBOLS) / 2 < KEM_NOISE_MARGIN * noise:
+        raise ValueError(f"q={q} is too small for n={n}: decryption noise could exceed the margin. Use a larger q or smaller n")
+    return vp
+
+def kem_encapsulate(public_key: dict) -> tuple[bytes, bytes]:
+    """
+    Encapsulate to a public key file of either KEM.
+
+    Returns:
+        Tuple of (shared_key, ciphertext_bytes)
+    """
+    match public_key.get("kem", "kyber"):
+        case "kyber":
+            return ML_KEM_768.encaps(bytes(public_key["ek"]))
+        case "veinn":
+            vp = kem_params(public_key["params"]["n"], public_key["params"]["q"])
+            ciphertext, shared_key = veinn_kem_encaps(public_key["ek"], vp)
+            return shared_key, json.dumps(ciphertext).encode()
+        case other:
+            raise ValueError(f"Unknown KEM {other!r}")
+
+def kem_decapsulate(private_key: dict, ciphertext: bytes) -> bytes:
+    """Recover the shared key using a private key file of either KEM."""
+    match private_key.get("kem", "kyber"):
+        case "kyber":
+            return ML_KEM_768.decaps(bytes(private_key["dk"]), ciphertext)
+        case "veinn":
+            vp = kem_params(private_key["params"]["n"], private_key["params"]["q"])
+            try:
+                parsed = json.loads(ciphertext)
+                valid = all(len(parsed[part]) == vp.n for part in ("c0", "c1", "c2"))
+            except (ValueError, KeyError, TypeError):
+                valid = False
+            if not valid:
+                raise ValueError("Malformed VEINN KEM ciphertext")
+            return veinn_kem_decaps(private_key["dk"], parsed, vp)
+        case other:
+            raise ValueError(f"Unknown KEM {other!r}")
+
+def mask_pad(v: np.ndarray, vp: VeinnParams) -> np.ndarray:
+    """Expand the Ring-LWE protected mask v into a pad that is uniform modulo q."""
+    raw = shake(vp.n * 8, v.astype('<i8').tobytes(), b"VEINN-PKE-PAD")
+    return np.frombuffer(raw, dtype='<i8') % vp.q
+
+def encode_mask(v: np.ndarray, q: int) -> np.ndarray:
+    """Scale a mask with coefficients in [-4, 4] (stored mod q) to multiples of q // 9."""
+    return ((v + 4) % q) * (q // MASK_SYMBOLS)
+
+def decode_mask(w: np.ndarray, q: int) -> np.ndarray:
+    """Round a noisy encode_mask() value to the nearest multiple of q // 9, recovering v."""
+    delta = q // MASK_SYMBOLS
+    digits = ((2 * w + delta) // (2 * delta)) % MASK_SYMBOLS
+    return (digits - 4) % q
+
 def veinn_pke_keygen(vp: VeinnParams) -> tuple[dict, dict]:
     """
     Generate VEINN public key encryption keypair.
@@ -112,6 +204,7 @@ def veinn_pke_keygen(vp: VeinnParams) -> tuple[dict, dict]:
     Returns:
         Tuple of (public_key, secret_key) as dictionaries
     """
+    validate_params(vp)
     n = vp.n
     
     # Generate inner VEINN key for message transformation
@@ -152,8 +245,8 @@ def veinn_pke_encrypt(pk: dict, m: bytes, vp: VeinnParams, rand_seed: bytes) -> 
     Ring-LWE encryption:
     - Sample ephemeral secret r and errors e0, e1
     - c0 = a*r + e0 (fresh LWE sample)
-    - c1 = b*r + e1 + v (mask using public key LWE sample)
-    - c2 = message + v (one-time pad with LWE mask)
+    - c1 = b*r + e1 + encode(v) (mask scaled by q // 9, hidden by the public key)
+    - c2 = message + H(v) (pad derived from the LWE-protected mask)
     
     Args:
         pk: Public key from keygen
@@ -172,6 +265,8 @@ def veinn_pke_encrypt(pk: dict, m: bytes, vp: VeinnParams, rand_seed: bytes) -> 
     
     # Apply inner VEINN transformation (message confusion)
     padded_m = pad_iso7816(m, 2 * n)
+    if len(padded_m) != 2 * n:
+        raise ValueError(f"Message of {len(m)} bytes needs n >= {len(m) // 2 + 1} to fit in one block, got n={n}")
     x = bytes_to_block(padded_m, n)
     y = permute_forward(x, inn_key)
     
@@ -185,12 +280,12 @@ def veinn_pke_encrypt(pk: dict, m: bytes, vp: VeinnParams, rand_seed: bytes) -> 
     a = np.array(pk["a"], dtype=np.int64)
     b = np.array(pk["b"], dtype=np.int64)
     
-    # Ring-LWE encryption: c0 = a*r + e0, c1 = b*r + e1 + v
+    # Ring-LWE encryption: c0 = a*r + e0, c1 = b*r + e1 + encode(v)
     c0 = (ring_convolution(a, r, vp.q) + e0) % vp.q
-    c1 = (ring_convolution(b, r, vp.q) + e1 + v) % vp.q
+    c1 = (ring_convolution(b, r, vp.q) + e1 + encode_mask(v, vp.q)) % vp.q
     
-    # One-time pad: c2 = transformed_message + v
-    c2 = (y + v) % vp.q
+    # Pad the message with a uniform value only the secret key holder can derive
+    c2 = (y + mask_pad(v, vp)) % vp.q
     
     ct = {
         "c0": c0.tolist(),
@@ -204,15 +299,15 @@ def veinn_pke_decrypt(sk: dict, ct: dict, vp: VeinnParams) -> bytes:
     VEINN PKE decryption using Ring-LWE.
     
     Decryption process:
-    1. Recover LWE mask: v' = c1 - c0*s
-    2. Recover transformed message: y' = c2 - v'
+    1. Recover LWE mask: v' = decode(c1 - c0*s)
+    2. Recover transformed message: y' = c2 - H(v')
     3. Apply inverse VEINN transformation
     4. Remove padding to get original message
     
     Ring-LWE decryption correctness:
-    - v' = c1 - c0*s = (b*r + e1 + v) - (a*r + e0)*s
-    - Since b = a*s + e_pk, we get v' ≈ v (up to small errors)
-    - Small errors are handled by error correction
+    - c1 - c0*s = (b*r + e1 + encode(v)) - (a*r + e0)*s
+    - Since b = a*s + e_pk, this equals encode(v) + e_pk*r + e1 - e0*s
+    - The noise is small relative to q // 9, so rounding recovers v exactly
     
     Args:
         sk: Secret key from keygen
@@ -230,11 +325,11 @@ def veinn_pke_decrypt(sk: dict, ct: dict, vp: VeinnParams) -> bytes:
     c1 = np.array(ct["c1"], dtype=np.int64)
     c2 = np.array(ct["c2"], dtype=np.int64)
     
-    # Recover LWE mask: v' = c1 - c0*s
-    v_prime = (c1 - ring_convolution(c0, s, vp.q)) % vp.q
+    # Recover LWE mask: v' = decode(c1 - c0*s)
+    v_prime = decode_mask((c1 - ring_convolution(c0, s, vp.q)) % vp.q, vp.q)
     
-    # Recover transformed message: y' = c2 - v'
-    y_prime = (c2 - v_prime) % vp.q
+    # Recover transformed message: y' = c2 - H(v')
+    y_prime = (c2 - mask_pad(v_prime, vp)) % vp.q
     
     # Apply inverse VEINN transformation
     inn_seed_bytes = b64decode(sk["inn_seed"])
@@ -289,7 +384,8 @@ def encaps(pk: dict, vp: Optional[VeinnParams] = None, keypair: str = "kyber") -
         case "kyber":
             return ML_KEM_768.encaps(pk)
         case "veinn":
-            return veinn_kem_encaps(pk, vp)
+            c, K = veinn_kem_encaps(pk, vp)
+            return K, c  # Same order as ML_KEM_768.encaps: (shared key, ciphertext)
 
 def veinn_kem_encaps(pk: dict, vp: VeinnParams) -> tuple[dict, bytes]:
     """
@@ -375,7 +471,7 @@ def veinn_kem_decaps(sk: dict, c: dict, vp: VeinnParams) -> bytes:
     h_c = shake(32, json.dumps(c).encode())
     
     # Constant-time comparison and key derivation
-    if json.dumps(c_prime) == json.dumps(c):
+    if hmac.compare_digest(json.dumps(c_prime).encode(), json.dumps(c).encode()):
         # Valid ciphertext: return real key
         K = shake(32, K_bar_prime + h_c)
     else:

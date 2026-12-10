@@ -17,6 +17,28 @@ class bcolors:
     UNDERLINE = '\033[4m'
 
 # -----------------------------
+# Accepted Input Ranges
+# -----------------------------
+# Enforced by validate_params and the validators in src/core.py. The upper limits on
+# n, rounds and layers catch typos that would otherwise run for days.
+MIN_N = 8
+MAX_N = 32768
+MAX_ROUNDS = 256
+MAX_LAYERS_PER_ROUND = 256
+MIN_TOTAL_LAYERS = 2     # rounds * layers_per_round; each layer is two Feistel steps
+MAX_SHUFFLE_STRIDE = MAX_N
+MIN_Q = 65537           # Smallest prime that holds a 16-bit plaintext word
+MAX_Q = 3037000493      # Largest prime whose square fits in int64
+MIN_SEED_LEN = 32
+MAX_SEED_LEN = 1024
+MIN_NONCE_LEN = 16
+MAX_NONCE_LEN = 1024
+MAX_VALIDITY_WINDOW = 10 * 365 * 24 * 3600  # Seconds
+CHAINING_MODES = ("cbc", "ctr", "cfb", "ecb")
+FILE_TYPES = ("json", "bin")
+KEMS = ("kyber", "veinn")
+
+# -----------------------------
 # Core Parameters
 # -----------------------------
 @dataclass
@@ -27,17 +49,18 @@ class VeinnParams:
     The VEINN construction is a custom block cipher using:
     - Large block sizes (n * 8 bytes) for post-quantum security
     - Multiple rounds with coupling layers (inspired by neural network architectures)
-    - LWE-based pseudorandom function for quantum-resistant key derivation
+    - A Ring-LWR round function, so the data path rests on a lattice problem
+    - Ring-LWE pseudorandom function for key derivation
     - Modular arithmetic over prime field for algebraic security
     """
-    n: int = 512  # Number of int64 words per block (4KB blocks for high throughput)
-    rounds: int = 15  # Number of cipher rounds (sufficient for cryptographic strength)
-    layers_per_round: int = 15  # Coupling layers per round (depth for diffusion)
-    shuffle_stride: int = 15  # Permutation stride (must be coprime with n)
-    use_lwe: bool = True  # Enable LWE-based key derivation for post-quantum security
-    valid: int = 3600  # Timestamp validity window in seconds
-    seed_len: int = 64  # Seed length for cryptographic randomness
-    q: int = 2013265921 #1049089  # Prime modulus for field operations (≈2^20 for efficiency) or #2**31 -1
+    n: int = 2048  # Number of words per block; a power of two from 8 to 32768, so x^n + 1 is cyclotomic
+    rounds: int = 15  # Number of cipher rounds, 1 to 256
+    layers_per_round: int = 15  # Coupling layers per round, 1 to 256
+    shuffle_stride: int = 15  # Permutation stride; odd, up to 32768, and not 1 mod n (the identity)
+    use_lwe: bool = True  # Ring-LWE key derivation is mandatory; False is rejected
+    valid: int = 3600  # Timestamp validity window in seconds, 1 to 10 years
+    seed_len: int = 64  # Seed length in bytes, 32 to 1024
+    q: int = 2013265921  # Prime modulus, 65537 to 3037000493 (q = 1 mod 2n enables the NTT, others use exact multiplication)
 
 
 # -----------------------------
@@ -51,12 +74,12 @@ class CouplingParams:
     Coupling layers are inspired by normalizing flows and neural architectures:
     - Split input into two halves
     - Transform one half based on the other
-    - Provides invertible nonlinear mixing
+    - Stay invertible even though the round function is lossy
     
-    The masks provide pseudorandom parameters for the affine transformations.
+    The masks are the secret ring elements of the Ring-LWR round function.
     """
-    mask_a: np.ndarray  # First transformation mask
-    mask_b: np.ndarray  # Second transformation mask
+    mask_a: np.ndarray  # Secret ring element for the step that updates the first half
+    mask_b: np.ndarray  # Secret ring element for the step that updates the second half
 
 # -----------------------------
 # Round Params 

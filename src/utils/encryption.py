@@ -1,10 +1,15 @@
 import math
 import hashlib
+import numbers
 import secrets
 import numpy as np
 from kyber_py.ml_kem import ML_KEM_768  # Using ML_KEM_768 for ~128-bit security
 
-from src.models import (VeinnParams, VeinnKey, CouplingParams, RoundParams, bcolors)
+from src.models import (
+    VeinnParams, VeinnKey, CouplingParams, RoundParams, bcolors,
+    MIN_N, MAX_N, MAX_ROUNDS, MAX_LAYERS_PER_ROUND, MIN_TOTAL_LAYERS, MAX_SHUFFLE_STRIDE, MIN_Q, MAX_Q,
+    MIN_SEED_LEN, MAX_SEED_LEN, MAX_VALIDITY_WINDOW
+)
 
 # -----------------------------
 # Ring Convolution with Iterative NTT
@@ -32,20 +37,30 @@ def ring_convolution(a, b, q, method="ntt"):
         Product polynomial a * b mod (x^n + 1, q)
     """
     n = len(a)
+    if n == 0 or n & (n - 1):
+        raise ValueError(f"{bcolors.FAIL}Ring dimension must be a power of two so x^n + 1 is cyclotomic, got {n}{bcolors.ENDC}")
     a = np.array(a, dtype=np.int64) % q
     b = np.array(b, dtype=np.int64) % q
     
-    if method == "naive":
+    if method not in ("naive", "ntt"):
+        raise ValueError("method must be one of: naive, ntt")
+
+    # The transform below only exists when Z_q contains a primitive 2n-th root of
+    # unity. Any other q would silently compute a wrong product, so those fall back to
+    # exact schoolbook multiplication in the same ring.
+    if method == "naive" or not ntt_supported(n, q):
         # Direct O(n^2) convolution with reduction mod (x^n + 1)
-        res = np.zeros(2*n, dtype=object)
+        dtype = np.int64 if q * q < 2**63 else object
+        wide_b = b.astype(dtype)
+        res = np.zeros(2*n, dtype=dtype)
         for i in range(n):
-            for j in range(n):
-                res[i+j] = (res[i+j] + int(a[i]) * int(b[j])) % q
+            # Reduce the product first: only the product is guaranteed to fit in int64
+            res[i:i+n] = (res[i:i+n] + (int(a[i]) * wide_b) % q) % q
         # Reduce modulo x^n + 1: coefficients of x^n and higher become negative
         res = (res[:n] - res[n:]) % q
         return res.astype(np.int64)
 
-    elif method == "ntt":
+    else:
         # Fast O(n log n) convolution using Number Theoretic Transform
         # Pad to 2n for full convolution, then reduce
         a_padded = np.zeros(2*n, dtype=np.int64)
@@ -66,8 +81,14 @@ def ring_convolution(a, b, q, method="ntt"):
         res = (res[:n] - res[n:]) % q
         return res.astype(np.int64)
 
-    else:
-        raise ValueError("method must be one of: naive, ntt")
+def ntt_supported(n: int, q: int) -> bool:
+    """
+    Report whether ring_convolution can use the NTT for length n modulo q.
+
+    Requires q = 1 (mod 2n) so a primitive 2n-th root of unity exists, and q^2 to fit
+    in int64 for the butterfly multiplications.
+    """
+    return (q - 1) % (2 * n) == 0 and q * q < 2**63
 
 def iterative_ntt(a: np.ndarray, root: int, q: int) -> np.ndarray:
     """
@@ -221,9 +242,8 @@ def sample_binomial(k: int, size: int, q: int) -> np.ndarray:
     Returns:
         np.ndarray: Array of size integers in [-k, k], reduced mod q
     """
-    # Need k bits per sample, size samples, split into a and b
-    num_bytes = size * k // 8 + (1 if size * k % 8 else 0)
-    bits = np.frombuffer(secrets.token_bytes(num_bytes), dtype=np.uint8)[:size * k] & 1
+    # Need k bits per sample, size samples, split into a and b (one bit per byte drawn)
+    bits = np.frombuffer(secrets.token_bytes(size * k), dtype=np.uint8) & 1
     # Reshape into size x k for a and b
     a = bits[::2][:size * k//2].reshape(size, k//2).sum(axis=1)
     b = bits[1::2][:size * k//2].reshape(size, k//2).sum(axis=1)
@@ -233,216 +253,55 @@ def sample_binomial(k: int, size: int, q: int) -> np.ndarray:
 # -----------------------------
 # Coupling Layer
 # -----------------------------
-def derive_layer_seed_from_masks_and_key(mask_a: np.ndarray, mask_b: np.ndarray, layer_idx: int) -> bytes:
+def rounding_modulus(q: int) -> int:
     """
-    Derives a cryptographic seed for a specific layer using input masks and layer index.
-    
-    This function implements a key derivation function (KDF) that combines two input masks
-    and a layer identifier to produce a deterministic seed for cryptographic operations.
-    
+    Choose the Ring-LWR rounding modulus p for a given q.
+
+    p is about sqrt(q), so rounding discards about half the bits of every coefficient.
+    Those discarded bits play the part of the error term in Ring-LWE.
+    """
+    return 1 << (q.bit_length() // 2)
+
+
+def round_to_p(values: np.ndarray, q: int, p: int) -> np.ndarray:
+    """Round coefficients from Z_q to Z_p: the nearest integer to (p / q) * v, mod p."""
+    return ((2 * p * values + q) // (2 * q)) % p
+
+
+def expand_to_field(count: int, q: int, *chunks: bytes) -> np.ndarray:
+    """Hash to count values modulo q. 64-bit reduction leaves a negligible bias."""
+    return np.frombuffer(shake(count * 8, *chunks), dtype='<i8') % q
+
+
+def lwr_round_function(x: np.ndarray, secret: np.ndarray, q: int, layer_idx: int, side: bytes) -> np.ndarray:
+    """
+    Keyed Ring-LWR function used as the coupling network's round function.
+
+    Computes f(x) = H2(round_p(H1(x) * s)) in Z_q[X]/(X^h + 1):
+    1. H1 maps x to a uniform ring element a, the public half of a Ring-LWR sample.
+    2. The product a * s with the secret ring element s is rounded down to Z_p. The
+       rounding makes the function lossy and non-linear, which is the source of the
+       lattice hardness, and is why it cannot be applied to the data directly.
+    3. H2 expands the rounded value to a uniform mask modulo q.
+
+    The coupling layer never has to invert f, so being lossy costs nothing.
+
     Args:
-        mask_a (np.ndarray): First input mask array
-        mask_b (np.ndarray): Second input mask array  
-        layer_idx (int): Layer index identifier for domain separation
-        
+        x: The half of the block that stays unchanged in this step, reduced mod q
+        secret: Secret ring element for this step
+        q: Field modulus
+        layer_idx: Layer index for domain separation
+        side: Domain separation between the two steps of a layer
+
     Returns:
-        bytes: 32-byte cryptographic seed derived from inputs
-        
-    Cryptographic Principles Applied:
-        - Domain separation: Layer index prevents cross-layer key reuse
-        - Hash-based key derivation: Uses SHAKE-256 for secure seed generation
-        - Collision resistance: SHAKE-256 provides strong collision resistance
+        Array the same length as x, uniform modulo q
     """
-    h = hashlib.shake_256()
-    
-    # Domain separation: Unique constant prevents collision with other protocols
-    h.update(b"VEINN-HILBERT-SEED")
-    
-    # Include both masks to ensure seed depends on all input material
-    h.update(mask_a.tobytes())
-    h.update(mask_b.tobytes())
-    
-    # Layer index provides domain separation between different layers
-    h.update(layer_idx.to_bytes(4, 'big'))
-    
-    # Extract 32 bytes using SHAKE-256's variable output length
-    return h.digest(32)
-
-
-def derive_kernel_from_seed(seed: bytes, tag: bytes, h: int, q: int) -> np.ndarray:
-    """
-    Derives a convolution kernel from a seed using cryptographic hash expansion.
-    
-    Generates pseudorandom coefficients for use in ring convolution operations by
-    expanding a seed with domain separation tags. Ensures the resulting kernel
-    has appropriate algebraic properties for the cryptographic scheme.
-    
-    Args:
-        seed (bytes): Cryptographic seed material
-        tag (bytes): Domain separation tag (e.g., b"R", b"S", b"M")
-        h (int): Half the dimension size (kernel length)
-        q (int): Modulus for coefficient reduction
-        
-    Returns:
-        np.ndarray: Array of h coefficients in range [0, q-1]
-        
-    Cryptographic Principles Applied:
-        - Pseudorandom generation: SHAKE-256 provides cryptographically secure randomness
-        - Domain separation: Tag parameter prevents key reuse across different purposes
-        - Uniform distribution: Modular reduction ensures coefficients are uniformly distributed
-        - Non-zero guarantee: First coefficient is made non-zero to maintain invertibility
-    """
-    sh = hashlib.shake_256()
-    sh.update(seed)
-    
-    # Domain separation: Tag ensures different kernels for R, S, M operations
-    sh.update(tag)
-    
-    # Generate 2*h bytes to construct h 16-bit values
-    raw = sh.digest(2*h)
-    
-    # Convert bytes to uint8 array, then combine pairs into 16-bit values
-    coeffs = np.frombuffer(raw, dtype=np.uint8).astype(np.int64)
-    
-    # Combine adjacent bytes into 16-bit coefficients and reduce modulo q
-    # This provides uniform distribution over [0, q-1]
-    coeffs = (coeffs[0::2] | (coeffs[1::2] << 8)) % q
-    
-    # Ensure first coefficient is non-zero to maintain algebraic properties
-    # This prevents degenerate cases in convolution operations
-    coeffs[0] = (coeffs[0] + 1) % q
-    
-    return coeffs
-
-
-def conv_op(vec: np.ndarray, kernel: np.ndarray, q: int) -> np.ndarray:
-    """
-    Performs modular ring convolution operation.
-    
-    Computes the convolution of a vector with a kernel using Number Theoretic
-    Transform (NTT) for efficiency, with all operations performed modulo q.
-    
-    Args:
-        vec (np.ndarray): Input vector
-        kernel (np.ndarray): Convolution kernel
-        q (int): Modulus for all operations
-        
-    Returns:
-        np.ndarray: Result of ring convolution modulo q
-        
-    Cryptographic Principles Applied:
-        - Ring arithmetic: Operations in polynomial ring Z_q[X]/(X^n + 1)
-        - NTT optimization: Uses Number Theoretic Transform for efficient computation
-        - Modular reduction: All operations maintained modulo q for security
-    """
-    # Delegate to optimized ring convolution with NTT method
-    return ring_convolution(vec, kernel.astype(np.int64), q, 'ntt')
-
-
-def block_apply_R(x1: np.ndarray, x2: np.ndarray, t: np.ndarray, q: int):
-    """
-    Applies the R transformation matrix in block form: R = [[I, Conv_t], [0, I]].
-    
-    This implements a linear transformation where the first block is modified by
-    a convolution with the second block, while the second block remains unchanged.
-    This structure ensures the transformation is invertible.
-    
-    Args:
-        x1 (np.ndarray): First half of input vector
-        x2 (np.ndarray): Second half of input vector  
-        t (np.ndarray): Convolution kernel for the transformation
-        q (int): Modulus for all operations
-        
-    Returns:
-        tuple: (transformed_x1, unchanged_x2)
-        
-    Cryptographic Principles Applied:
-        - Feistel-like structure: Only one half is modified, ensuring invertibility
-        - Linear transformation: Maintains vector space structure
-        - Modular arithmetic: All operations performed modulo q
-    """
-    # R = [[I, Conv_t],[0,I]] - upper triangular block matrix
-    # First component: x1 + Conv_t(x2), Second component: x2 (unchanged)
-    return ( (x1 + conv_op(x2, t, q)) % q, x2.copy() )
-
-
-def block_apply_S(x1: np.ndarray, x2: np.ndarray, u: np.ndarray, q: int):
-    """
-    Applies the S transformation matrix in block form: S = [[I, 0], [Conv_u, I]].
-    
-    This implements a linear transformation where the second block is modified by
-    a convolution with the first block, while the first block remains unchanged.
-    Combined with R, this creates a complete mixing transformation.
-    
-    Args:
-        x1 (np.ndarray): First half of input vector
-        x2 (np.ndarray): Second half of input vector
-        u (np.ndarray): Convolution kernel for the transformation  
-        q (int): Modulus for all operations
-        
-    Returns:
-        tuple: (unchanged_x1, transformed_x2)
-        
-    Cryptographic Principles Applied:
-        - Feistel-like structure: Only one half is modified, ensuring invertibility
-        - Linear transformation: Maintains vector space structure  
-        - Complementary to R: Together with R provides full mixing
-    """
-    # S = [[I,0],[Conv_u,I]] - lower triangular block matrix
-    # First component: x1 (unchanged), Second component: x2 + Conv_u(x1)
-    return ( x1.copy(), (x2 + conv_op(x1, u, q)) % q )
-
-
-def block_apply_R_inv(y1: np.ndarray, y2: np.ndarray, t: np.ndarray, q: int):
-    """
-    Applies the inverse R transformation: R^(-1) = [[I, -Conv_t], [0, I]].
-    
-    Inverts the R transformation by subtracting the convolution term that was
-    added in the forward direction. The structure ensures perfect invertibility.
-    
-    Args:
-        y1 (np.ndarray): First half of transformed vector
-        y2 (np.ndarray): Second half of transformed vector
-        t (np.ndarray): Same convolution kernel used in forward transformation
-        q (int): Modulus for all operations
-        
-    Returns:
-        tuple: (recovered_x1, recovered_x2)
-        
-    Cryptographic Principles Applied:
-        - Perfect invertibility: Exactly reverses the R transformation
-        - Modular arithmetic: Subtraction performed modulo q
-        - Structure preservation: Maintains the block structure
-    """
-    # R^{-1} = [[I,-Conv_t],[0,I]] - inverse by negating off-diagonal term
-    # First component: y1 - Conv_t(y2), Second component: y2 (unchanged)
-    return ( (y1 - conv_op(y2, t, q)) % q, y2.copy() )
-
-
-def block_apply_S_inv(y1: np.ndarray, y2: np.ndarray, u: np.ndarray, q: int):
-    """
-    Applies the inverse S transformation: S^(-1) = [[I, 0], [-Conv_u, I]].
-    
-    Inverts the S transformation by subtracting the convolution term that was
-    added in the forward direction. Combined with R_inv, enables complete decryption.
-    
-    Args:
-        y1 (np.ndarray): First half of transformed vector
-        y2 (np.ndarray): Second half of transformed vector  
-        u (np.ndarray): Same convolution kernel used in forward transformation
-        q (int): Modulus for all operations
-        
-    Returns:
-        tuple: (recovered_x1, recovered_x2)
-        
-    Cryptographic Principles Applied:
-        - Perfect invertibility: Exactly reverses the S transformation
-        - Modular arithmetic: Subtraction performed modulo q
-        - Complementary inversion: Works with R_inv to provide complete decryption
-    """
-    # S^{-1} = [[I,0],[-Conv_u,I]] - inverse by negating off-diagonal term
-    # First component: y1 (unchanged), Second component: y2 - Conv_u(y1)
-    return ( y1.copy(), (y2 - conv_op(y1, u, q)) % q )
+    h = x.shape[0]
+    p = rounding_modulus(q)
+    tag = b"VEINN-LWR|" + side + b"|%d" % layer_idx
+    a = expand_to_field(h, q, tag, b"a", x.astype('<i8').tobytes())
+    rounded = round_to_p(ring_convolution(a, secret, q), q, p)
+    return expand_to_field(h, q, tag, b"f", rounded.astype('<i8').tobytes())
 
 # -----------------------------
 # Shuffle
@@ -685,7 +544,7 @@ def modinv(a: int, m: int) -> int:
         raise ValueError(f"{bcolors.FAIL}Modular inverse does not exist{bcolors.ENDC}")
     return x % m
 
-def inv_vec_mod_q(arr: np.ndarray) -> np.ndarray:
+def inv_vec_mod_q(arr: np.ndarray, q: int) -> np.ndarray:
     """
     Compute modular inverse for each element in array.
     
@@ -694,13 +553,14 @@ def inv_vec_mod_q(arr: np.ndarray) -> np.ndarray:
     
     Args:
         arr: Array of elements to invert
+        q: Modulus
         
     Returns:
         Array of modular inverses
     """
     out = np.zeros_like(arr, dtype=np.int64)
     for i, v in enumerate(arr.astype(int).tolist()):
-        out[i] = modinv(v, VeinnParams.q)
+        out[i] = modinv(v, q)
     return out
 
 def ensure_coprime_to_q_vec(vec, q):
@@ -741,22 +601,22 @@ def shake(expand_bytes: int, *chunks: bytes) -> bytes:
         Pseudorandom bytes of specified length
     """
     xof = hashlib.shake_256()
-    # Domain separation: prefix each chunk with its length
+    # Domain separation: prefix each chunk with its length. Chunks too long for the
+    # 2-byte prefix (e.g. serialized keys at large n) use an escape plus 8 bytes.
     for c in chunks:
-        xof.update(len(c).to_bytes(2, 'big'))
+        if len(c) < 0xFFFF:
+            xof.update(len(c).to_bytes(2, 'big'))
+        else:
+            xof.update(b"\xff\xff" + len(c).to_bytes(8, 'big'))
         xof.update(c)
     return xof.digest(expand_bytes)
 
 def derive_u16(count: int, vp: VeinnParams, *chunks: bytes) -> np.ndarray:
     """
-    Derive pseudorandom integers using either LWE-based PRF or direct SHAKE expansion.
+    Derive pseudorandom integers modulo q using the Ring-LWE PRF.
     
-    Two modes:
-    1. LWE mode: Uses Ring-LWE for post-quantum security (quantum-resistant PRF)
-    2. Direct mode: Uses SHAKE-256 directly (classical security)
-    
-    The LWE mode provides security against quantum attacks by basing hardness
-    on the Ring Learning With Errors problem, a well-studied lattice problem.
+    Bases the output on the Ring Learning With Errors problem, a well-studied
+    lattice problem believed to resist quantum attacks.
     
     Args:
         count: Number of integers to generate
@@ -766,13 +626,7 @@ def derive_u16(count: int, vp: VeinnParams, *chunks: bytes) -> np.ndarray:
     Returns:
         Array of pseudorandom integers modulo q
     """
-    if vp.use_lwe:
-        # Use LWE-based PRF for post-quantum security
-        seed_derive = shake(32, *chunks)
-        return lwe_prf_expand(seed_derive, count, vp)
-    # Fallback to direct SHAKE expansion for classical security
-    raw = shake(count * 2, *chunks)
-    return np.frombuffer(raw, dtype=np.uint16)[:count].astype(np.int64).copy()
+    return lwe_prf_expand(shake(32, *chunks), count, vp)
 
 def pad_iso7816(data: bytes, blocksize: int) -> bytes:
     """
@@ -842,8 +696,10 @@ def lwe_prf_expand(seed: bytes, out_n: int, vp: VeinnParams) -> np.ndarray:
     """
     n = vp.n
     # Derive LWE parameters from seed with domain separation
-    s = np.frombuffer(shake(n * 8, seed, b"s"), dtype=np.int64)[:n] & (vp.q - 1)
-    a = np.frombuffer(shake(n * 8, seed, b"A"), dtype=np.int64)[:n] & (vp.q - 1)
+    # Reduce with % q: q - 1 is not an all-ones mask, so "& (q - 1)" would keep only
+    # the set bits of q - 1 (just 4 bits per word for the default q).
+    s = np.frombuffer(shake(n * 8, seed, b"s"), dtype=np.int64)[:n] % vp.q
+    a = np.frombuffer(shake(n * 8, seed, b"A"), dtype=np.int64)[:n] % vp.q
     
     # Sample small error from discrete Gaussian approximation
     raw = shake(n, seed, b"e")
@@ -861,138 +717,109 @@ def lwe_prf_expand(seed: bytes, out_n: int, vp: VeinnParams) -> np.ndarray:
     # Expand output by cycling through b
     out = np.zeros(out_n, dtype=np.int64)
     for i in range(out_n):
-        out[i] = int(b[i % n]) & (vp.q - 1)
+        out[i] = int(b[i % n])
     
     assert out.shape == (out_n,), f"Expected output shape {(out_n,)}, got {out.shape}"
     return out
 
 def coupling_forward(x: np.ndarray, cp: CouplingParams, key: VeinnParams, layer_idx: int) -> np.ndarray:
     """
-    Forward coupling layer transformation (encryption direction).
-    
-    Implements an invertible coupling transformation:
-    1. Split input x = (x1, x2) into two halves
-    2. x1' = x1 + f(x2) where f uses mask_a
-    3. x2' = x2 + g(x1') where g uses mask_b
-    
-    This provides:
-    - Invertible nonlinear mixing between halves
-    - Diffusion across the entire block
-    - Resistance to differential cryptanalysis
-    
-    The ring convolutions provide algebraic mixing within each half.
-    
+    Forward coupling layer: two Feistel steps over Z_q with a Ring-LWR round function.
+
+    1. x1' = x1 + f_a(x2)
+    2. x2' = x2 + f_b(x1')
+
+    Each half is updated from the other, so the layer inverts exactly even though the
+    round function is lossy. Noise cannot be added to the data itself without destroying
+    invertibility, so this is where the lattice problem enters the data path.
+
     Args:
-        x (np.ndarray): Input vector of length n
-        cp (CouplingParams): Coupling parameters containing masks
-        key (VeinnParams): Cryptographic key parameters including modulus q
+        x (np.ndarray): Input vector of length n, with words in Z_q
+        cp (CouplingParams): Secret ring elements for the two steps
+        key (VeinnParams): Parameters including modulus q
         layer_idx (int): Layer index for domain separation
-        
+
     Returns:
         np.ndarray: Transformed vector of same length as input
-        
-    Cryptographic Principles Applied:
-        - Domain separation: Layer-specific seeds prevent cross-layer attacks
-        - Three-stage mixing: R-M-S sequence provides strong diffusion
-        - Perfect invertibility: Each operation is exactly reversible
-        - Pseudorandom parameterization: All kernels derived from cryptographic seeds
-        - Modular arithmetic: All operations performed in Z_q for security
     """
-    n = x.shape[0]
-    h = n // 2  # Half dimension for block operations
-    q = key.q   # Modulus for all arithmetic operations
-    
-    assert x.shape == (n,), f"Input must be 1D array of length {n}"
-    
-    # Split input into two halves for block operations
-    x1 = x[:h].astype(np.int64).copy()
-    x2 = x[h:].astype(np.int64).copy()
-    
-    # Derive layer-specific seed using domain separation
-    seed = derive_layer_seed_from_masks_and_key(cp.mask_a, cp.mask_b, layer_idx)
-    
-    # Generate three different kernels from the seed using domain separation tags
-    t = derive_kernel_from_seed(seed, b"R", h, q)  # R transformation kernel
-    u = derive_kernel_from_seed(seed, b"S", h, q)  # S transformation kernel  
-    m = derive_kernel_from_seed(seed, b"M", h, q)  # Middle transformation kernel
-
-    # Apply three-stage transformation: R -> M -> S
-    # Stage 1: Apply R transformation (upper triangular)
-    y1, y2 = block_apply_R(x1, x2, t, q)
-    
-    # Stage 2: Apply middle transformation M (additive mixing)
-    # This adds additional diffusion between the R and S operations
-    y1, y2 = ( y1 + conv_op(y2, m, q) % q, y2)
-    
-    # Stage 3: Apply S transformation (lower triangular)  
-    y1, y2 = block_apply_S(y1, y2, u, q)
-    
-    # Recombine halves into single output vector
-    return np.concatenate([y1.astype(np.int64), y2.astype(np.int64)])
+    h = x.shape[0] // 2
+    q = key.q
+    x = x.astype(np.int64) % q
+    x1, x2 = x[:h], x[h:]
+    y1 = (x1 + lwr_round_function(x2, cp.mask_a, q, layer_idx, b"A")) % q
+    y2 = (x2 + lwr_round_function(y1, cp.mask_b, q, layer_idx, b"B")) % q
+    return np.concatenate([y1, y2])
 
 
-def coupling_inverse(y: np.ndarray, cp: CouplingParams, key, layer_idx: int) -> np.ndarray:
+def coupling_inverse(y: np.ndarray, cp: CouplingParams, key: VeinnParams, layer_idx: int) -> np.ndarray:
     """
-    Inverse coupling layer transformation (decryption direction).
-    
-    Reverses the coupling transformation by applying operations in reverse order:
-    1. Split transformed input x = (x1', x2')
-    2. x2 = x2' - g(x1') (reverse second coupling)
-    3. x1 = x1' - f(x2) (reverse first coupling)
-            
-    Exactly reverses the forward coupling transformation by applying the inverse
-    operations in reverse order: S^(-1) -> M^(-1) -> R^(-1). Uses the same
-    layer-derived seeds to ensure perfect decryption.
+    Inverse coupling layer: undoes the two steps of coupling_forward in reverse order.
 
-    Exact inversion is guaranteed by the coupling layer structure.
-    
+    1. x2 = x2' - f_b(x1')
+    2. x1 = x1' - f_a(x2)
+
     Args:
-        y (np.ndarray): Transformed vector to decrypt
-        cp (CouplingParams): Same coupling parameters used in forward direction
-        key: Cryptographic key parameters including modulus q  
-        layer_idx (int): Same layer index used in forward direction
-        
+        y (np.ndarray): Transformed vector, with words in Z_q
+        cp (CouplingParams): Same secret ring elements used in the forward direction
+        key (VeinnParams): Parameters including modulus q
+        layer_idx (int): Same layer index used in the forward direction
+
     Returns:
         np.ndarray: Recovered original vector
-        
-    Cryptographic Principles Applied:
-        - Perfect invertibility: Exactly reverses the forward transformation
-        - Inverse operation order: S^(-1) -> M^(-1) -> R^(-1) sequence
-        - Consistent parameterization: Uses same seeds as forward direction
-        - Modular arithmetic: All inverse operations performed modulo q
-        - Domain separation: Same layer-specific seeding as forward pass
     """
-    n = y.shape[0]
-    h = n // 2  # Half dimension for block operations
-    q = key.q   # Modulus for all arithmetic operations
-    
-    assert y.shape == (n,), f"Input must be 1D array of length {n}"
-    
-    # Split transformed input into two halves
-    y1 = y[:h].astype(np.int64).copy()
-    y2 = y[h:].astype(np.int64).copy()
+    h = y.shape[0] // 2
+    q = key.q
+    y = y.astype(np.int64) % q
+    y1, y2 = y[:h], y[h:]
+    x2 = (y2 - lwr_round_function(y1, cp.mask_b, q, layer_idx, b"B")) % q
+    x1 = (y1 - lwr_round_function(x2, cp.mask_a, q, layer_idx, b"A")) % q
+    return np.concatenate([x1, x2])
 
-    # Derive same layer-specific seed as forward direction
-    seed = derive_layer_seed_from_masks_and_key(cp.mask_a, cp.mask_b, layer_idx)
-    
-    # Generate same three kernels using identical domain separation tags
-    t = derive_kernel_from_seed(seed, b"R", h, q)  # R transformation kernel
-    u = derive_kernel_from_seed(seed, b"S", h, q)  # S transformation kernel
-    m = derive_kernel_from_seed(seed, b"M", h, q)  # Middle transformation kernel
+def check_int_range(name: str, value, low: int, high: int) -> None:
+    """Raise ValueError unless value is an integer (not a bool) in [low, high]."""
+    if not isinstance(value, numbers.Integral) or isinstance(value, bool):
+        raise ValueError(f"{bcolors.FAIL}{name} must be an integer, got {value!r}{bcolors.ENDC}")
+    if not low <= value <= high:
+        raise ValueError(f"{bcolors.FAIL}{name} must be between {low} and {high}, got {value}{bcolors.ENDC}")
 
-    # Apply inverse transformations in reverse order: S^(-1) -> M^(-1) -> R^(-1)
-    # Stage 1: Apply S inverse (reverse lower triangular operation)
-    y1, y2 = block_apply_S_inv(y1, y2, u, q)
-    
-    # Stage 2: Apply M inverse (subtract middle transformation)
-    # This reverses the additive mixing applied in forward direction
-    y1 = (y1 - conv_op(y2, m, q)) % q
-    
-    # Stage 3: Apply R inverse (reverse upper triangular operation)
-    y1, y2 = block_apply_R_inv(y1, y2, t, q)
+def validate_params(vp: VeinnParams) -> None:
+    """
+    Reject parameters that break Ring-LWE or stop the cipher being a bijection on its blocks.
 
-    # Recombine halves into single recovered vector
-    return np.concatenate([y1.astype(np.int64), y2.astype(np.int64)])
+    - use_lwe must be True: key material always comes from the Ring-LWE PRF.
+    - n must be a power of two: Ring-LWE needs x^n + 1 to be cyclotomic, and coupling
+      layers split the block into equal halves in the ring of dimension n / 2.
+    - rounds and layers_per_round must be at least 1, and their product at least 2. Each
+      layer is two Feistel steps, and Luby-Rackoff needs four for a strong permutation.
+    - shuffle_stride must be coprime with n to be a permutation, and not 1 mod n, which
+      would leave every word in place.
+    - q must be prime: the S-box and the scaling layer need inverses for all non-zero
+      elements. It must hold a 16-bit plaintext word, and q^2 must fit in int64 because
+      products of two residues are computed in int64.
+    - seed_len and valid must be in range, though they do not affect invertibility.
+
+    Raises:
+        ValueError: If any requirement is not met
+    """
+    if vp.use_lwe is not True:
+        raise ValueError(f"{bcolors.FAIL}Ring-LWE is required: use_lwe cannot be disabled{bcolors.ENDC}")
+    check_int_range("n", vp.n, MIN_N, MAX_N)
+    if vp.n & (vp.n - 1):
+        raise ValueError(f"{bcolors.FAIL}n must be a power of two so x^n + 1 is cyclotomic, got {vp.n}{bcolors.ENDC}")
+    check_int_range("rounds", vp.rounds, 1, MAX_ROUNDS)
+    check_int_range("layers_per_round", vp.layers_per_round, 1, MAX_LAYERS_PER_ROUND)
+    if vp.rounds * vp.layers_per_round < MIN_TOTAL_LAYERS:
+        raise ValueError(f"{bcolors.FAIL}rounds * layers_per_round must be at least {MIN_TOTAL_LAYERS}: a block needs four Feistel steps, got {vp.rounds} * {vp.layers_per_round}{bcolors.ENDC}")
+    check_int_range("shuffle_stride", vp.shuffle_stride, 1, MAX_SHUFFLE_STRIDE)
+    if math.gcd(vp.shuffle_stride, vp.n) != 1:
+        raise ValueError(f"{bcolors.FAIL}shuffle_stride must be coprime with n (odd), got {vp.shuffle_stride}{bcolors.ENDC}")
+    if vp.shuffle_stride % vp.n == 1:
+        raise ValueError(f"{bcolors.FAIL}shuffle_stride {vp.shuffle_stride} is 1 mod n={vp.n}, so the shuffle would do nothing{bcolors.ENDC}")
+    check_int_range("q", vp.q, MIN_Q, MAX_Q)  # Bounded first: primality testing is trial division
+    if factorize(vp.q) != [vp.q]:
+        raise ValueError(f"{bcolors.FAIL}q must be prime, got {vp.q}{bcolors.ENDC}")
+    check_int_range("seed_len", vp.seed_len, MIN_SEED_LEN, MAX_SEED_LEN)
+    check_int_range("valid", vp.valid, 1, MAX_VALIDITY_WINDOW)
 
 def key_from_seed(seed: bytes, vp: VeinnParams) -> VeinnKey:
     """
@@ -1013,6 +840,8 @@ def key_from_seed(seed: bytes, vp: VeinnParams) -> VeinnKey:
     Returns:
         Complete cipher key with all round parameters
     """
+    validate_params(vp)
+
     n = vp.n
     h = n // 2
     
@@ -1027,7 +856,7 @@ def key_from_seed(seed: bytes, vp: VeinnParams) -> VeinnKey:
             # Domain separation: unique tag for each layer
             tag = b"VEINN|r%d|l%d" % (r, l)
             
-            # Derive coupling masks using LWE-PRF
+            # Derive the layer's secret ring elements using the Ring-LWE PRF
             mask_a = derive_u16(h, vp, seed, tag, b"A")
             mask_b = derive_u16(h, vp, seed, tag, b"B")
             
@@ -1035,14 +864,15 @@ def key_from_seed(seed: bytes, vp: VeinnParams) -> VeinnKey:
             cpls.append(CouplingParams(mask_a, mask_b))
 
         # Derive invertible per-element scaling factors
-        scale = derive_u16(n, vp, seed, b"ring", bytes([r]))
+        round_tag = r.to_bytes(max(1, (r.bit_length() + 7) // 8), 'big')
+        scale = derive_u16(n, vp, seed, b"ring", round_tag)
         scale = scale.astype(np.int64)
         
-        # Ensure all scaling factors are coprime to q (invertible)
-        scale = ensure_coprime_to_q_vec(scale, VeinnParams.q)
+        # Ensure all scaling factors are coprime to this key's q (invertible)
+        scale = ensure_coprime_to_q_vec(scale, vp.q) % vp.q
         
         # Precompute modular inverses for decryption efficiency
-        scale_inv = inv_vec_mod_q(scale)
+        scale_inv = inv_vec_mod_q(scale, vp.q)
 
         assert scale.shape == (n,), f"Ring scale shape mismatch: expected {(n,)}, got {scale.shape}"
         assert scale_inv.shape == (n,), f"Ring inv shape mismatch: expected {(n,)}, got {scale_inv.shape}"
@@ -1060,7 +890,7 @@ def permute_forward(x: np.ndarray, key: VeinnKey) -> np.ndarray:
     VEINN block cipher encryption (forward permutation).
     
     Implements a Feistel-like structure with multiple rounds:
-    1. Coupling layers (nonlinear mixing inspired by neural networks)
+    1. Coupling layers (Feistel steps with a Ring-LWR round function)
     2. Invertible element-wise scaling (algebraic complexity)
     3. S-box layer (confusion via nonlinear substitution)
     4. Shuffle layer (diffusion via permutation)
@@ -1175,9 +1005,18 @@ def bytes_to_block(b: bytes, n: int) -> np.ndarray:
     arr = np.frombuffer(padded, dtype='<u2')[:n].copy()
     return arr.astype(np.int64)
 
+def ciphertext_to_bytes(blocks: list) -> bytes:
+    """
+    Serialize ciphertext blocks for authentication.
+
+    Ciphertext words are residues mod q and can exceed 16 bits, so block_to_bytes
+    (which is for plaintext blocks) would drop their high bits from the HMAC input.
+    """
+    return b"".join(np.asarray(b).astype('<i8').tobytes() for b in blocks)
+
 def block_to_bytes(x: np.ndarray) -> bytes:
     """
-    Convert cipher block back to byte string.
+    Convert plaintext block back to byte string.
     
     Interprets integer array as 16-bit words and converts to bytes.
     Inverse of bytes_to_block operation.
@@ -1194,13 +1033,28 @@ def block_to_bytes(x: np.ndarray) -> bytes:
 # Serialization and File I/O
 # -----------------------------
 
+def nonce_to_block(material: bytes, vp: VeinnParams) -> np.ndarray:
+    """
+    Map an IV or counter value onto one block.
+
+    Material that does not fit in a block is hashed down rather than truncated, so
+    small blocks never lose the bytes (such as a CTR counter) that keep them distinct.
+    """
+    if len(material) > vp.n * 2:
+        material = shake(vp.n * 2, material)
+    return bytes_to_block(material, vp.n)
+
+# Chaining combines words with addition mod q, not XOR. Words are residues mod q, and
+# XOR can produce a value >= q, which reduction then maps onto a different word so that
+# decryption cannot recover it. Addition is a bijection on Z_q for every q.
+
 def encrypt_blocks_cbc(blocks: list, key: VeinnKey, iv: bytes, vp: VeinnParams) -> list:
     """
     Cipher Block Chaining (CBC) mode encryption.
     
-    CBC Mode: C[i] = Encrypt(P[i] ⊕ C[i-1]), where C[0] = IV
+    CBC Mode: C[i] = Encrypt(P[i] + C[i-1] mod q), where C[0] = IV
     
-    Each plaintext block is XORed with the previous ciphertext block before encryption.
+    Each plaintext block is added to the previous ciphertext block before encryption.
     This creates interdependence between blocks, fixing the ECB vulnerability.
     
     Security properties:
@@ -1211,15 +1065,15 @@ def encrypt_blocks_cbc(blocks: list, key: VeinnKey, iv: bytes, vp: VeinnParams) 
     if not blocks:
         return []
     
-    # Convert IV to block format for XOR
-    iv_block = bytes_to_block(iv.ljust(vp.n * 2, b'\x00'), vp.n)
+    # Convert IV to block format for chaining
+    iv_block = nonce_to_block(iv, vp)
     
     encrypted_blocks = []
     prev_ciphertext = iv_block  # Start with IV
     
     for i, plaintext_block in enumerate(blocks):
-        # CBC: XOR plaintext with previous ciphertext
-        chained_input = (plaintext_block ^ prev_ciphertext) % vp.q
+        # CBC: add previous ciphertext to plaintext
+        chained_input = (plaintext_block + prev_ciphertext) % vp.q
         
         # Encrypt the chained input
         ciphertext_block = permute_forward(chained_input, key)
@@ -1233,12 +1087,12 @@ def encrypt_blocks_cbc(blocks: list, key: VeinnKey, iv: bytes, vp: VeinnParams) 
 
 def decrypt_blocks_cbc(enc_blocks: list, key: VeinnKey, iv: bytes, vp: VeinnParams) -> list:
     """
-    CBC mode decryption: P[i] = Decrypt(C[i]) ⊕ C[i-1]
+    CBC mode decryption: P[i] = Decrypt(C[i]) - C[i-1] mod q
     """
     if not enc_blocks:
         return []
     
-    iv_block = bytes_to_block(iv.ljust(vp.n * 2, b'\x00'), vp.n)
+    iv_block = nonce_to_block(iv, vp)
     
     decrypted_blocks = []
     prev_ciphertext = iv_block
@@ -1247,8 +1101,8 @@ def decrypt_blocks_cbc(enc_blocks: list, key: VeinnKey, iv: bytes, vp: VeinnPara
         # Decrypt the ciphertext
         decrypted_intermediate = permute_inverse(ciphertext_block, key)
         
-        # XOR with previous ciphertext to get plaintext
-        plaintext_block = (decrypted_intermediate ^ prev_ciphertext) % vp.q
+        # Subtract previous ciphertext to get plaintext
+        plaintext_block = (decrypted_intermediate - prev_ciphertext) % vp.q
         decrypted_blocks.append(plaintext_block)
         
         # Update for next iteration
@@ -1261,9 +1115,9 @@ def encrypt_blocks_ctr(blocks: list, key: VeinnKey, nonce: bytes, vp: VeinnParam
     """
     Counter (CTR) mode encryption.
     
-    CTR Mode: C[i] = P[i] ⊕ Encrypt(Nonce || Counter[i])
+    CTR Mode: C[i] = P[i] + Encrypt(Nonce || Counter[i]) mod q
     
-    Encrypts a counter value and XORs with plaintext. This creates a stream cipher
+    Encrypts a counter value and adds it to the plaintext. This creates a stream cipher
     from a block cipher. Each block uses a different counter value.
     
     Security properties:
@@ -1275,14 +1129,13 @@ def encrypt_blocks_ctr(blocks: list, key: VeinnKey, nonce: bytes, vp: VeinnParam
     
     for i, plaintext_block in enumerate(blocks):
         # Create counter block: nonce + block index
-        counter_bytes = nonce + i.to_bytes(8, 'big')
-        counter_block = bytes_to_block(counter_bytes.ljust(vp.n * 2, b'\x00'), vp.n)
+        counter_block = nonce_to_block(nonce + i.to_bytes(8, 'big'), vp)
         
         # Encrypt counter to create keystream
         keystream_block = permute_forward(counter_block, key)
         
-        # XOR plaintext with keystream
-        ciphertext_block = (plaintext_block ^ keystream_block) % vp.q
+        # Add keystream to plaintext
+        ciphertext_block = (plaintext_block + keystream_block) % vp.q
         encrypted_blocks.append(ciphertext_block)
     
     return encrypted_blocks
@@ -1290,16 +1143,23 @@ def encrypt_blocks_ctr(blocks: list, key: VeinnKey, nonce: bytes, vp: VeinnParam
 
 def decrypt_blocks_ctr(enc_blocks: list, key: VeinnKey, nonce: bytes, vp: VeinnParams) -> list:
     """
-    CTR mode decryption (identical to encryption due to XOR properties)
+    CTR mode decryption: P[i] = C[i] - Encrypt(Nonce || Counter[i]) mod q
     """
-    return encrypt_blocks_ctr(enc_blocks, key, nonce, vp)  # CTR is symmetric
+    decrypted_blocks = []
+    
+    for i, ciphertext_block in enumerate(enc_blocks):
+        counter_block = nonce_to_block(nonce + i.to_bytes(8, 'big'), vp)
+        keystream_block = permute_forward(counter_block, key)
+        decrypted_blocks.append((ciphertext_block - keystream_block) % vp.q)
+    
+    return decrypted_blocks
 
 
 def encrypt_blocks_cfb(blocks: list, key: VeinnKey, iv: bytes, vp: VeinnParams) -> list:
     """
     Cipher Feedback (CFB) mode encryption.
     
-    CFB Mode: C[i] = P[i] ⊕ Encrypt(C[i-1]), where C[0] = IV
+    CFB Mode: C[i] = P[i] + Encrypt(C[i-1]) mod q, where C[0] = IV
     
     Encrypts the previous ciphertext block and XORs with current plaintext.
     Creates a self-synchronizing stream cipher.
@@ -1312,7 +1172,7 @@ def encrypt_blocks_cfb(blocks: list, key: VeinnKey, iv: bytes, vp: VeinnParams) 
     if not blocks:
         return []
     
-    iv_block = bytes_to_block(iv.ljust(vp.n * 2, b'\x00'), vp.n)
+    iv_block = nonce_to_block(iv, vp)
     
     encrypted_blocks = []
     feedback_register = iv_block  # Start with IV
@@ -1321,8 +1181,8 @@ def encrypt_blocks_cfb(blocks: list, key: VeinnKey, iv: bytes, vp: VeinnParams) 
         # Encrypt the feedback register
         keystream_block = permute_forward(feedback_register, key)
         
-        # XOR plaintext with keystream to get ciphertext
-        ciphertext_block = (plaintext_block ^ keystream_block) % vp.q
+        # Add keystream to plaintext to get ciphertext
+        ciphertext_block = (plaintext_block + keystream_block) % vp.q
         encrypted_blocks.append(ciphertext_block)
         
         # Update feedback register with current ciphertext
@@ -1332,12 +1192,12 @@ def encrypt_blocks_cfb(blocks: list, key: VeinnKey, iv: bytes, vp: VeinnParams) 
 
 def decrypt_blocks_cfb(enc_blocks: list, key: VeinnKey, iv: bytes, vp: VeinnParams) -> list:
     """
-    CFB mode decryption: P[i] = C[i] ⊕ Encrypt(C[i-1])
+    CFB mode decryption: P[i] = C[i] - Encrypt(C[i-1]) mod q
     """
     if not enc_blocks:
         return []
     
-    iv_block = bytes_to_block(iv.ljust(vp.n * 2, b'\x00'), vp.n)
+    iv_block = nonce_to_block(iv, vp)
     
     decrypted_blocks = []
     feedback_register = iv_block
@@ -1346,8 +1206,8 @@ def decrypt_blocks_cfb(enc_blocks: list, key: VeinnKey, iv: bytes, vp: VeinnPara
         # Encrypt the feedback register
         keystream_block = permute_forward(feedback_register, key)
         
-        # XOR ciphertext with keystream to get plaintext
-        plaintext_block = (ciphertext_block ^ keystream_block) % vp.q
+        # Subtract keystream from ciphertext to get plaintext
+        plaintext_block = (ciphertext_block - keystream_block) % vp.q
         decrypted_blocks.append(plaintext_block)
         
         # Update feedback register with current ciphertext

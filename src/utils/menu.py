@@ -1,11 +1,11 @@
 import os
 import json
 import numpy as np
-from base64 import b64encode, b64decode
 from src.models import (VeinnParams)
-from src.utils.keystore import(create_keystore, store_key_in_keystore, retrieve_key_from_keystore)
-from src.utils.keygen import(generate_keypair)
+from src.utils.keystore import(create_keystore, store_key_in_keystore, load_or_create_seed, retrieve_seed)
+from src.utils.keygen import(generate_keypair, public_key_file)
 from src.core import(
+    parse_nonce,
     encrypt_with_pub, decrypt_with_priv, veinn_from_seed, encrypt_with_public_veinn, 
     decrypt_with_public_veinn
 )
@@ -22,21 +22,19 @@ def options():
     - Round count: more rounds = higher security, slower operation  
     - Layers per round: coupling layer depth
     - Shuffle stride: must be coprime to n for proper permutation
-    - LWE usage: enables post-quantum security
     - Custom nonce: for deterministic encryption scenarios
     - Modulus: prime field for arithmetic operations
     
     Returns:
         Tuple of configured parameters for VEINN construction
     """     
-    n = int(input(f"Number of {np.int64} words per block (default {VeinnParams.n}): ").strip() or VeinnParams.n)
+    n = int(input(f"Number of words per block, a power of two (default {VeinnParams.n}): ").strip() or VeinnParams.n)
     rounds = int(input(f"Number of rounds (default {VeinnParams.rounds}): ").strip() or VeinnParams.rounds)
     layers_per_round = int(input(f"Layers per round (default {VeinnParams.layers_per_round}): ").strip() or VeinnParams.layers_per_round)
     shuffle_stride = int(input(f"Shuffle stride (default {VeinnParams.shuffle_stride}): ").strip() or VeinnParams.shuffle_stride)
-    use_lwe = input("Use LWE PRF for key nonlinearity (y/n) [y]: ").strip().lower() or "y"    
     nonce_str = input("Custom nonce (base64, blank for random): ").strip() or None
     q = int(input(f"Modulus q (default {VeinnParams.q}): ").strip() or VeinnParams.q)
-    return n, rounds, layers_per_round, shuffle_stride, use_lwe, nonce_str, q
+    return n, rounds, layers_per_round, shuffle_stride, nonce_str, q
 
 # -----------------------------
 # CLI Main with Interactive Menu
@@ -67,6 +65,11 @@ def menu_generate_keypair():
     - Post-quantum cryptography: Kyber provides quantum-resistant security
     - Key management: Secure storage options for private keys
     """
+    kem = input("KEM (kyber/veinn) [kyber]: ").strip().lower() or "kyber"
+    n, q = None, None
+    if kem == "veinn":
+        n = int(input(f"Ring dimension, a power of two (default {VeinnParams.n}): ").strip() or VeinnParams.n)
+        q = int(input(f"Modulus q (default {VeinnParams.q}): ").strip() or VeinnParams.q)
     pubfile = input("Public key filename (default public_key.json): ").strip() or "public_key.json"
     use_keystore = input("Store private key in keystore? (y/n) [y]: ").strip().lower() or "y"
     
@@ -78,21 +81,20 @@ def menu_generate_keypair():
     else:
         privfile = input("Private key filename (default private_key.json): ").strip() or "private_key.json"
     
-    # Generate Kyber keypair using ML-KEM-768
-    keypair = generate_keypair()
+    keypair = generate_keypair(kem, n, q)
     
     # Save public key (always in plaintext file)
     with open(pubfile, "w") as f:
-        json.dump({"ek": keypair["ek"]}, f)
+        json.dump(public_key_file(keypair), f)
     
     # Save private key based on user choice
     if use_keystore == "y":
         store_key_in_keystore(passphrase, key_name, keypair, keystore)
-        print(f"Kyber keys generated: {pubfile} (public), private stored in keystore")
+        print(f"{kem} keys generated: {pubfile} (public), private stored in keystore")
     else:
         with open(privfile, "w") as f:
             json.dump(keypair, f)
-        print(f"Kyber keys generated: {pubfile} (public), {privfile} (private)")
+        print(f"{kem} keys generated: {pubfile} (public), {privfile} (private)")
 
 def menu_encrypt_with_pub():
     """
@@ -113,21 +115,20 @@ def menu_encrypt_with_pub():
         return
     
     print("Supports multiple chaining modes:")
-    print("- CBC: Cipher Block Chaining (XOR previous ciphertext with current plaintext)")
-    print("- CTR: Counter mode (encrypt counter + nonce, XOR with plaintext)")
-    print("- CFB: Cipher Feedback (encrypt previous ciphertext, XOR with plaintext)")
-    mode = input("Choose cbc, ctr, or cfb [cbc]: ").strip() or "cbc"
+    print("- CBC: Cipher Block Chaining (add previous ciphertext to current plaintext mod q)")
+    print("- CTR: Counter mode (encrypt counter + nonce, add to plaintext mod q)")
+    print("- CFB: Cipher Feedback (encrypt previous ciphertext, add to plaintext mod q)")
+    mode = input("Choose cbc, ctr, or cfb [cbc]: ").strip().lower() or "cbc"
 
     inpath = input("Optional input file path (blank = prompt): ").strip() or None    
-    file_type = input("Output file type (JSON/BIN) [json]: ").strip() or "json"
+    file_type = input("Output file type (JSON/BIN) [json]: ").strip().lower() or "json"
     
     # Collect Veinn parameters
-    n, rounds, layers_per_round, shuffle_stride, use_lwe, nonce_str, q = options()
+    n, rounds, layers_per_round, shuffle_stride, nonce_str, q = options()
     seed_len = int(input(f"Seed length (default {VeinnParams.seed_len}): ").strip() or VeinnParams.seed_len)
     
-    use_lwe = use_lwe == "y"
-    nonce = b64decode(nonce_str) if nonce_str else None    
-    vp = VeinnParams(n=n, rounds=rounds, layers_per_round=layers_per_round, shuffle_stride=shuffle_stride, use_lwe=use_lwe, q=q)
+    nonce = parse_nonce(nonce_str)
+    vp = VeinnParams(n=n, rounds=rounds, layers_per_round=layers_per_round, shuffle_stride=shuffle_stride, q=q)
     
     message = None    
     if inpath is None:        
@@ -158,7 +159,7 @@ def menu_decrypt_with_priv():
         privfile = input("Kyber private key file (default private_key.json): ").strip() or "private_key.json"
     
     encfile = input("Encrypted file to decrypt (default enc_pub): ").strip() or "enc_pub"
-    file_type = input("Output file type (JSON/BIN) [json] : ").strip() or "json"
+    file_type = input("Output file type (JSON/BIN) [json] : ").strip().lower() or "json"
     encfile = encfile + "." + file_type
     validity_window = int(input(f"Timestamp validity window in seconds (default {VeinnParams.valid}): ").strip() or VeinnParams.valid)
     
@@ -186,21 +187,18 @@ def menu_veinn_from_seed():
         keystore = input("Keystore filename (default keystore.json): ").strip() or "keystore.json"
         passphrase = input("Keystore passphrase: ")
         key_name = input("Seed name in keystore: ")
-        seed_data = retrieve_key_from_keystore(passphrase, key_name, keystore)
-        seed_input = seed_data["seed"]
+        seed_input = retrieve_seed(passphrase, key_name, keystore)
     else:
-        seed_input = input("Enter seed string (publicly shared): ").strip()
+        seed_input = input("Enter secret seed string: ").strip()
     
     # Collect Veinn parameters
-    n = int(input(f"Number of {np.int64} words per block (default {VeinnParams.n}): ").strip() or VeinnParams.n)
+    n = int(input(f"Number of words per block, a power of two (default {VeinnParams.n}): ").strip() or VeinnParams.n)
     rounds = int(input(f"Number of rounds (default {VeinnParams.rounds}): ").strip() or VeinnParams.rounds)
     layers_per_round = int(input(f"Layers per round (default {VeinnParams.layers_per_round}): ").strip() or VeinnParams.layers_per_round)
     shuffle_stride = int(input(f"Shuffle stride (default {VeinnParams.shuffle_stride}): ").strip() or VeinnParams.shuffle_stride)
-    use_lwe = input("Use LWE PRF for key nonlinearity (y/n) [y]: ").strip().lower() or "y"
-    use_lwe = use_lwe == "y"
     q = int(input(f"Modulus q (default {VeinnParams.q}): ").strip() or VeinnParams.q)
     
-    vp = VeinnParams(n=n, rounds=rounds, layers_per_round=layers_per_round, shuffle_stride=shuffle_stride, use_lwe=use_lwe, q=q)
+    vp = VeinnParams(n=n, rounds=rounds, layers_per_round=layers_per_round, shuffle_stride=shuffle_stride, q=q)
     veinn_from_seed(seed_input, vp)
 
 def menu_encrypt_with_public_veinn():
@@ -220,36 +218,33 @@ def menu_encrypt_with_public_veinn():
     
     seed_input, keystore, passphrase, key_name = None, None, None, None
     print("Supports multiple chaining modes:")
-    print("- CBC: Cipher Block Chaining (XOR previous ciphertext with current plaintext)")
-    print("- CTR: Counter mode (encrypt counter + nonce, XOR with plaintext)")
-    print("- CFB: Cipher Feedback (encrypt previous ciphertext, XOR with plaintext)")
-    mode = input("Choose cbc, ctr, or cfb [cbc]: ").strip() or "cbc"
+    print("- CBC: Cipher Block Chaining (add previous ciphertext to current plaintext mod q)")
+    print("- CTR: Counter mode (encrypt counter + nonce, add to plaintext mod q)")
+    print("- CFB: Cipher Feedback (encrypt previous ciphertext, add to plaintext mod q)")
+    mode = input("Choose cbc, ctr, or cfb [cbc]: ").strip().lower() or "cbc"
     if use_keystore == "y":
         keystore = input("Keystore filename (default keystore.json): ").strip() or "keystore.json"
         passphrase = input("Keystore passphrase: ")
         key_name = input("Seed name in keystore: ")
         
-        # Store seed in keystore if needed
-        store_key_in_keystore(passphrase, key_name, {"seed": key_name}, keystore)
-        seed_data = retrieve_key_from_keystore(passphrase, key_name, keystore)
-        seed_input = seed_data["seed"]
+        # Reuse the named seed, or generate a random one on first use
+        seed_input = load_or_create_seed(passphrase, key_name, keystore)
     else:
-        seed_input = input("Enter public seed string: ").strip()
+        seed_input = input("Enter secret seed string: ").strip()
     
     inpath = input("Optional input file path (blank = prompt): ").strip() or None 
     if inpath == None:
         message = input("Message to encrypt: ")    
     
     out_file = input("Output encrypted filename (default enc_pub_veinn): ").strip() or "enc_pub_veinn"      
-    file_type = input("Output file type (JSON/BIN) [json] : ").strip() or "json"
+    file_type = input("Output file type (JSON/BIN) [json] : ").strip().lower() or "json"
     
     # Collect cipher parameters
-    n, rounds, layers_per_round, shuffle_stride, use_lwe, nonce_str, q = options()
-    use_lwe = use_lwe == "y"
-    nonce = b64decode(nonce_str) if nonce_str else None
-    vp = VeinnParams(n=n, rounds=rounds, layers_per_round=layers_per_round, shuffle_stride=shuffle_stride, use_lwe=use_lwe, q=q)
+    n, rounds, layers_per_round, shuffle_stride, nonce_str, q = options()
+    nonce = parse_nonce(nonce_str)
+    vp = VeinnParams(n=n, rounds=rounds, layers_per_round=layers_per_round, shuffle_stride=shuffle_stride, q=q)
     
-    encrypt_with_public_veinn(seed_input, file_type, message, inpath, vp, out_file, nonce, mode=mode)
+    encrypt_with_public_veinn(seed_input, file_type, message, inpath, vp, out_file, nonce=nonce, mode=mode)
 
 def menu_decrypt_with_public_veinn():
     """
@@ -270,13 +265,12 @@ def menu_decrypt_with_public_veinn():
         keystore = input("Keystore filename (default keystore.json): ").strip() or "keystore.json"
         passphrase = input("Keystore passphrase: ")
         key_name = input("Seed name in keystore: ")
-        seed_data = retrieve_key_from_keystore(passphrase, key_name, keystore)
-        seed_input = seed_data["seed"]
+        seed_input = retrieve_seed(passphrase, key_name, keystore)
     else:
-        seed_input = input("Enter public seed string: ").strip()
+        seed_input = input("Enter secret seed string: ").strip()
     
     enc_file = input("Encrypted file to decrypt (default enc_pub_veinn): ").strip() or "enc_pub_veinn"
-    file_type = input("Output file type (JSON/BIN) [json] : ").strip() or "json"
+    file_type = input("Output file type (JSON/BIN) [json] : ").strip().lower() or "json"
     validity_window = int(input(f"Timestamp validity window in seconds (default {VeinnParams.valid}): ").strip() or VeinnParams.valid)
     enc_file = enc_file + "." + file_type
     
