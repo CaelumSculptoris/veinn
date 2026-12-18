@@ -48,6 +48,29 @@ def create_keystore(passphrase: str, keystore_file: str):
         pickle.dump(keystore, kf)
     print(f"Keystore created at {keystore_file}")
 
+class _PlainDataUnpickler(pickle.Unpickler):
+    """Load only plain containers and strings: a pickle naming any class could run code."""
+    def find_class(self, module, name):
+        raise pickle.UnpicklingError(f"keystore files cannot reference {module}.{name}")
+
+def read_keystore_file(keystore_file: str) -> dict:
+    """
+    Read a keystore's outer structure without running code from the file.
+
+    Entry names and the salt are not encrypted, so no passphrase is needed.
+
+    Raises:
+        ValueError: If the file is not a keystore
+    """
+    with open(keystore_file, "rb") as kf:
+        try:
+            keystore = _PlainDataUnpickler(kf).load()
+        except Exception as error:
+            raise ValueError(f"{bcolors.FAIL}{keystore_file} is not a keystore{bcolors.ENDC}") from error
+    if not (isinstance(keystore, dict) and isinstance(keystore.get("salt"), str) and isinstance(keystore.get("keys"), dict)):
+        raise ValueError(f"{bcolors.FAIL}{keystore_file} is not a keystore{bcolors.ENDC}")
+    return keystore
+
 def load_keystore(passphrase: str, keystore_file: str):
     """
     Load and unlock encrypted keystore.
@@ -65,8 +88,7 @@ def load_keystore(passphrase: str, keystore_file: str):
         Tuple of (keystore_data, fernet_cipher)
     """
     # Load keystore from file
-    with open(keystore_file, "rb") as kf:
-        keystore = pickle.load(kf)
+    keystore = read_keystore_file(keystore_file)
     
     # Retrieve stored salt
     salt = b64decode(keystore["salt"])

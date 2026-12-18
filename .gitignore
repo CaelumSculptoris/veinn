@@ -31,3 +31,6 @@ Thumbs.db
 !package.json
 !package-lock.json
 !vite.config.js
+
+# Files created through the web interface
+workspace/

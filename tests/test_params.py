@@ -58,8 +58,10 @@ from src.utils.encryption import (
     ring_convolution,
     round_to_p,
     rounding_modulus,
+    shake,
     validate_params,
 )
+from src.utils.lattice import stretch_seed
 from src.utils.keygen import decaps, encaps, generate_keypair, veinn_kem_keygen
 from src.utils.keystore import load_or_create_seed, retrieve_seed, store_key_in_keystore
 from src.utils.menu import menu_decrypt_with_public_veinn, menu_encrypt_with_public_veinn
@@ -416,7 +418,11 @@ class TestAuthenticationAndSeedSecrecy(CliCase):
         self.assertEqual(self.run_main("veinn_decrypt", "--seed", "wrong seed", "--encfile", "m.json")[0], 1)
         tag = json.loads(Path("key_m.json").read_text())["hmac"]
         metadata = json.loads(Path("key_m.json").read_text())
-        self.assertEqual(tag, compute_mac(b"top secret seed", metadata["veinn_metadata"], b"", b64decode(metadata["iv_b64"]), metadata["timestamp"], read_ciphertext_with_iv("m.json", "json")[2]))
+        blocks = read_ciphertext_with_iv("m.json", "json")[2]
+        mac_input = (metadata["veinn_metadata"], b"", b64decode(metadata["iv_b64"]), metadata["timestamp"], blocks)
+        mac_key = shake(32, stretch_seed("top secret seed", metadata["veinn_metadata"]["kdf"]), b"VEINN2-mac")
+        self.assertEqual(tag, compute_mac(mac_key, *mac_input))
+        self.assertNotEqual(tag, compute_mac(b"top secret seed", *mac_input))
         self.assertNotEqual(tag, compute_mac(b"wrong seed", metadata["veinn_metadata"], b"", b64decode(metadata["iv_b64"]), metadata["timestamp"], read_ciphertext_with_iv("m.json", "json")[2]))
 
 
@@ -563,9 +569,10 @@ class TestCliInputsAndOutput(CliCase):
         import web
         for kem in ("kyber", "veinn"):
             with self.subTest(kem=kem):
-                result = web.run_operation({"operation": "generate_keypair", "kem": kem, "n": 64, "q": VeinnParams.q, "pubfile": "w_pub.json", "privfile": "w_priv.json"})
-                self.assertIn("w_pub.json", result["output"])
-                public = json.loads(Path("w_pub.json").read_text())
+                pubfile = f"w_pub_{kem}.json"
+                result = web.run_operation({"operation": "generate_keypair", "kem": kem, "n": 64, "q": VeinnParams.q, "pubfile": pubfile, "privfile": f"w_priv_{kem}.json"})
+                self.assertIn(pubfile, result["output"])
+                public = json.loads(Path(pubfile).read_text())
                 self.assertNotIn("dk", public)
                 self.assertEqual(public.get("kem", "kyber"), kem)
 
@@ -637,9 +644,9 @@ class TestCliRoundTrip(CliCase):
             ("--rounds", str(MAX_ROUNDS)),
             ("--rounds", "1", "--layers_per_round", str(MAX_LAYERS_PER_ROUND)),
             ("--shuffle_stride", "7"),
-            ("--q", str(MIN_Q)),
-            ("--q", str(MAX_Q)),
-            ("--q", "1049089"),
+            ("--q", "269221889"),   # Smallest prime the lattice cipher accepts
+            ("--q", "3036413953"),  # Largest
+            ("--q", "469762049"),
             ("--seed_len", str(MIN_SEED_LEN)),
             ("--seed_len", str(MAX_SEED_LEN)),
             ("--nonce", b64encode(bytes(range(16))).decode()),
@@ -695,7 +702,7 @@ class TestMenu(unittest.TestCase):
 
     def test_round_trip_with_custom_q_and_nonce(self):
         nonce = bytes(range(16))
-        self.encrypt(mode="CTR", file_type="BIN", nonce=b64encode(nonce).decode(), q="1049089")
+        self.encrypt(mode="CTR", file_type="BIN", nonce=b64encode(nonce).decode(), q="469762049")
         self.assertEqual(read_ciphertext_with_iv("m.bin", "bin")[4], nonce)
         answers = ["n", "seed", "m", "bin", ""]
         with patch("builtins.input", side_effect=answers), patch("builtins.print"):
@@ -838,7 +845,7 @@ class TestKemChoice(CliCase):
 
     def test_kem_ring_is_independent_of_cipher_parameters(self):
         self.assertEqual(self.generate("--n", "128", name="i")[0], 0)
-        code, output = self.run_main("public_encrypt", "--pubfile", "i_pub.json", "--in_path", "message.txt", "--out_file", "i", "--n", "32", "--rounds", "2", "--layers_per_round", "1", "--shuffle_stride", "5", "--q", "1049089")
+        code, output = self.run_main("public_encrypt", "--pubfile", "i_pub.json", "--in_path", "message.txt", "--out_file", "i", "--n", "32", "--rounds", "2", "--layers_per_round", "1", "--shuffle_stride", "5", "--q", "469762049")
         self.assertEqual(code, 0, output)
         code, output = self.run_main("public_decrypt", "--privfile", "i_priv.json", "--encfile", "i.json")
         self.assertEqual(code, 0, output)

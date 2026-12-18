@@ -231,14 +231,14 @@ class TestUserParams(unittest.TestCase):
                 os.chdir(previous_directory)
 
     def test_file_pipeline_recovers_custom_q_from_metadata(self):
-        for overrides in self.PARAMS[:3]:
-            for mode, file_type in (("cbc", "json"), ("ctr", "bin"), ("cfb", "json"), ("ecb", "bin")):
+        for overrides in (dict(n=8, q=269221889), dict(n=16, q=469762049), dict(n=16, q=3036413953)):
+            for mode, file_type in (("tweak", "bin"), ("cbc", "json"), ("ctr", "bin"), ("cfb", "json"), ("ecb", "bin")):
                 with self.subTest(mode=mode, **overrides):
                     message, recovered = self._file_round_trip(self.params(**overrides), mode, file_type)
                     self.assertEqual(recovered, message)
 
     def test_hmac_covers_high_bits_of_ciphertext_words(self):
-        vp = self.params(q=2**31 - 1)
+        vp = self.params(q=469762049)
         previous_directory = os.getcwd()
         with tempfile.TemporaryDirectory() as directory:
             os.chdir(directory)
@@ -246,7 +246,7 @@ class TestUserParams(unittest.TestCase):
                 with patch("builtins.print"):
                     path = encrypt_with_public_veinn("seed", "json", message="secret", vp=vp, out_file="c", mode="cbc")
                     _, _, blocks, *_ = read_ciphertext_with_iv(path, "json")
-                    blocks[0][0] ^= 1 << 20
+                    blocks[0][0] ^= 1 << 15
                     with open(path, "w") as file:
                         json.dump({"encrypted": [block.tolist() for block in blocks]}, file)
                     with self.assertRaisesRegex(ValueError, "HMAC"):

@@ -1,0 +1,1 @@
+{"veinn_metadata": {"n": 64, "rounds": 2, "layers_per_round": 2, "shuffle_stride": 15, "use_lwe": true, "q": 2013265921, "chaining_mode": "ctr"}, "enc_seed_b64": "", "hmac": "a30c6c0a5f04a660049cdfd3bf24361094fd71a1f0f968b7a932268c608c357e", "iv_b64": "7TawN2e0wgu/GyQdsIN+Fw==", "timestamp": 1796902428.4159548}

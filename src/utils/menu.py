@@ -115,10 +115,11 @@ def menu_encrypt_with_pub():
         return
     
     print("Supports multiple chaining modes:")
-    print("- CBC: Cipher Block Chaining (add previous ciphertext to current plaintext mod q)")
-    print("- CTR: Counter mode (encrypt counter + nonce, add to plaintext mod q)")
-    print("- CFB: Cipher Feedback (encrypt previous ciphertext, add to plaintext mod q)")
-    mode = input("Choose cbc, ctr, or cfb [cbc]: ").strip().lower() or "cbc"
+    print("- TWEAK: Each block is encrypted independently under its own tweak (recommended)")
+    print("- CBC: Cipher Block Chaining (add previous ciphertext to current plaintext)")
+    print("- CTR: Counter mode (encrypt a counter block, add to plaintext)")
+    print("- CFB: Cipher Feedback (encrypt previous ciphertext, add to plaintext)")
+    mode = input("Choose tweak, cbc, ctr, or cfb [tweak]: ").strip().lower() or "tweak"
 
     inpath = input("Optional input file path (blank = prompt): ").strip() or None    
     file_type = input("Output file type (JSON/BIN) [json]: ").strip().lower() or "json"
@@ -218,10 +219,11 @@ def menu_encrypt_with_public_veinn():
     
     seed_input, keystore, passphrase, key_name = None, None, None, None
     print("Supports multiple chaining modes:")
-    print("- CBC: Cipher Block Chaining (add previous ciphertext to current plaintext mod q)")
-    print("- CTR: Counter mode (encrypt counter + nonce, add to plaintext mod q)")
-    print("- CFB: Cipher Feedback (encrypt previous ciphertext, add to plaintext mod q)")
-    mode = input("Choose cbc, ctr, or cfb [cbc]: ").strip().lower() or "cbc"
+    print("- TWEAK: Each block is encrypted independently under its own tweak (recommended)")
+    print("- CBC: Cipher Block Chaining (add previous ciphertext to current plaintext)")
+    print("- CTR: Counter mode (encrypt a counter block, add to plaintext)")
+    print("- CFB: Cipher Feedback (encrypt previous ciphertext, add to plaintext)")
+    mode = input("Choose tweak, cbc, ctr, or cfb [tweak]: ").strip().lower() or "tweak"
     if use_keystore == "y":
         keystore = input("Keystore filename (default keystore.json): ").strip() or "keystore.json"
         passphrase = input("Keystore passphrase: ")

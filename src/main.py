@@ -10,7 +10,7 @@ from src.utils.menu import(
     menu_veinn_from_seed
     )
 from src.models import (
-    VeinnParams, bcolors, CHAINING_MODES, FILE_TYPES, KEMS, MIN_N, MAX_N, MAX_ROUNDS,
+    VeinnParams, bcolors, CHAINING_MODES, DEFAULT_MODE, FILE_TYPES, KEMS, MIN_N, MAX_N, MAX_ROUNDS,
     MAX_LAYERS_PER_ROUND, MAX_SHUFFLE_STRIDE, MIN_Q, MAX_Q, MIN_SEED_LEN, MAX_SEED_LEN,
     MIN_NONCE_LEN, MAX_NONCE_LEN, MAX_VALIDITY_WINDOW
 )
@@ -22,7 +22,7 @@ def add_cipher_arguments(parser):
     parser.add_argument("--rounds", type=int, default=VeinnParams.rounds, help=f"Cipher rounds: 1 to {MAX_ROUNDS} (default %(default)s)")
     parser.add_argument("--layers_per_round", type=int, default=VeinnParams.layers_per_round, help=f"Coupling layers per round: 1 to {MAX_LAYERS_PER_ROUND} (default %(default)s)")
     parser.add_argument("--shuffle_stride", type=int, default=VeinnParams.shuffle_stride, help=f"Odd, up to {MAX_SHUFFLE_STRIDE}, and not 1 mod n (default %(default)s)")
-    parser.add_argument("--q", type=int, default=VeinnParams.q, help=f"Prime modulus from {MIN_Q} to {MAX_Q} (default %(default)s)")
+    parser.add_argument("--q", type=int, default=VeinnParams.q, help="Prime modulus: 1 mod 65536 and at least 2^28 (default %(default)s)")
 def add_input_arguments(parser):
     """Add the plaintext source: a message or a file, not both."""
     source = parser.add_mutually_exclusive_group()
@@ -73,7 +73,7 @@ def main():
     public_encrypt_parser.add_argument("--seed_len", type=int, default=32, help=f"Seed length in bytes: {MIN_SEED_LEN} to {MAX_SEED_LEN} (default %(default)s)")
     public_encrypt_parser.add_argument("--nonce", help=f"Custom nonce: base64 of {MIN_NONCE_LEN} to {MAX_NONCE_LEN} bytes")
     public_encrypt_parser.add_argument("--out_file", default="enc_pub")
-    public_encrypt_parser.add_argument("--mode", choices=CHAINING_MODES, default="cbc")
+    public_encrypt_parser.add_argument("--mode", choices=CHAINING_MODES, default=DEFAULT_MODE)
 
     public_decrypt_parser = subparsers.add_parser("public_decrypt", help="Decrypt with private key")
     public_decrypt_parser.add_argument("--keystore", default="keystore.json")
@@ -92,7 +92,7 @@ def main():
     add_cipher_arguments(veinn_encrypt_parser)
     veinn_encrypt_parser.add_argument("--nonce", help=f"Custom nonce: base64 of {MIN_NONCE_LEN} to {MAX_NONCE_LEN} bytes")
     veinn_encrypt_parser.add_argument("--out_file", default="enc_pub_veinn")
-    veinn_encrypt_parser.add_argument("--mode", choices=CHAINING_MODES, default="cbc")
+    veinn_encrypt_parser.add_argument("--mode", choices=CHAINING_MODES, default=DEFAULT_MODE)
 
     veinn_decrypt_parser = subparsers.add_parser("veinn_decrypt", help="Decrypt with a shared secret seed")
     add_seed_arguments(veinn_decrypt_parser)

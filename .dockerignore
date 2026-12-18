@@ -21,3 +21,4 @@ enc_pub*.json
 key*.json
 ui-test-cipher.json
 decrypted.txt
+workspace

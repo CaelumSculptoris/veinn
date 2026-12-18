@@ -4,12 +4,13 @@ import hashlib
 import hmac
 import os
 import secrets
+import tempfile
 import numpy as np
 import time
 from typing import Optional
 from base64 import b64encode, b64decode
 from src.models import (
-    VeinnParams, bcolors, CHAINING_MODES, FILE_TYPES, MIN_NONCE_LEN, MAX_NONCE_LEN,
+    VeinnParams, bcolors, CHAINING_MODES, DEFAULT_MODE, FILE_TYPES, MIN_NONCE_LEN, MAX_NONCE_LEN,
     MIN_SEED_LEN, MAX_SEED_LEN, MAX_VALIDITY_WINDOW
 )
 from src.utils.keygen import (kem_encapsulate, kem_decapsulate)
@@ -19,6 +20,11 @@ from src.utils.encryption import (
     decrypt_blocks_cbc, decrypt_blocks_cfb, decrypt_blocks_ctr, check_int_range, validate_params
 )
 from src.utils.keystore import (retrieve_key_from_keystore)
+from src.utils.lattice import (
+    FORMAT_VERSION, LATTICE_P, SALT_BYTES, blocks_to_bytes, bytes_to_blocks, decrypt_blocks, derive_subkeys,
+    encrypt_blocks, lattice_key, new_kdf_params, stretch_seed, validate_lattice_params
+)
+from src.utils.security_estimate import estimate_round_function
 
 # -----------------------------
 # Input Validation
@@ -108,6 +114,76 @@ def write_plaintext(plaintext: bytes, out_path: str) -> dict:
     return {"text": text, "file": out_path}
 
 # -----------------------------
+# Lattice Cipher Files (Format 2)
+# -----------------------------
+def warn_if_weak(vp: VeinnParams) -> None:
+    """Say so when a block is too small for the Ring-LWR problem behind the cipher to be hard."""
+    estimate = estimate_round_function(vp.n, vp.q)
+    if not estimate["recommended"]:
+        print(f"{bcolors.WARNING}WARNING: n={vp.n} gives about {estimate['classical']} bits against known lattice attacks. Use n >= 1024 to protect anything{bcolors.ENDC}")
+
+def read_input(message: Optional[str], in_path: Optional[str]) -> bytes:
+    """Return the plaintext from a file or a text message."""
+    if in_path:
+        with open(in_path, "rb") as f:
+            return f.read()
+    if not message:
+        raise ValueError(f"{bcolors.FAIL}Message required for text mode{bcolors.ENDC}")
+    return message.encode('utf-8')
+
+def write_lattice_ciphertext(master: bytes, message_bytes: bytes, vp: VeinnParams, mode: str, nonce: Optional[bytes], file_type: str, out_file: str, kem_ciphertext: bytes, extra_metadata: dict) -> str:
+    """Encrypt with the lattice cipher, authenticate everything, and write the file pair."""
+    nonce = nonce or secrets.token_bytes(16)
+    encryption_key, mac_key = derive_subkeys(master, vp, mode)
+    blocks = bytes_to_blocks(pad_iso7816(message_bytes, vp.n * 2), vp.n)
+    encrypted = encrypt_blocks(mode, blocks, lattice_key(encryption_key, vp), nonce)
+    metadata = {
+        "format": FORMAT_VERSION,
+        "n": vp.n,
+        "rounds": vp.rounds,
+        "layers_per_round": vp.layers_per_round,
+        "shuffle_stride": vp.shuffle_stride,
+        "q": vp.q,
+        "p": LATTICE_P,
+        "chaining_mode": mode,
+        **extra_metadata,
+    }
+    timestamp = time.time()
+    hmac_value = compute_mac(mac_key, metadata, kem_ciphertext, nonce, timestamp, encrypted)
+    path = out_file + "." + file_type
+    write_ciphertext_with_iv(path, file_type, encrypted, metadata, kem_ciphertext, hmac_value, nonce, timestamp)
+    return path
+
+def read_lattice_ciphertext(master: bytes, metadata: dict, kem_ciphertext: bytes, enc_blocks: list, hmac_value: str, iv: bytes, timestamp: float, out_path: str, vp_override: Optional[VeinnParams]) -> dict:
+    """Verify the MAC over the file as written, then decrypt and write the plaintext."""
+    mode = metadata.get("chaining_mode")
+    # The MAC key depends only on the secret, so this check runs before any field is trusted
+    verify_mac(hmac_value, shake(32, master, b"VEINN2-mac"), metadata, kem_ciphertext, iv, timestamp, enc_blocks)
+    validate_mode(mode)
+    vp = vp_override or VeinnParams(
+        n=metadata["n"],
+        rounds=metadata["rounds"],
+        layers_per_round=metadata["layers_per_round"],
+        shuffle_stride=metadata["shuffle_stride"],
+        q=metadata["q"],
+    )
+    validate_lattice_params(vp)
+    validate_ciphertext_blocks(enc_blocks, vp)
+    for block in enc_blocks:
+        if block.max() >= LATTICE_P:
+            raise ValueError(f"{bcolors.FAIL}Ciphertext word is outside the range 0 to q - 1{bcolors.ENDC}")
+    encryption_key, _ = derive_subkeys(master, vp, mode)
+    decrypted = decrypt_blocks(mode, [block.astype(np.uint16) for block in enc_blocks], lattice_key(encryption_key, vp), iv)
+    return write_plaintext(unpad_iso7816(blocks_to_bytes(decrypted)), out_path)
+
+def check_format(metadata: dict) -> int:
+    """Return the file's format: 1 for files from before the lattice cipher, which record none."""
+    version = metadata.get("format", 1)
+    if version not in (1, FORMAT_VERSION):
+        raise ValueError(f"{bcolors.FAIL}This file uses format {version!r}, which this version of VEINN can't read{bcolors.ENDC}")
+    return version
+
+# -----------------------------
 # Encryption/Decryption
 # -----------------------------
 
@@ -148,117 +224,49 @@ def veinn_from_seed(seed_input: str, vp: VeinnParams):
     - Custom cipher: Non-standard construction
     """
     validate_seed(seed_input)
-    seed = seed_input.encode('utf-8')
-    k = key_from_seed(seed, vp)  # Custom key derivation function
-    print(f"Derived VEINN key with params: n={vp.n}, rounds={vp.rounds}, layers_per_round={vp.layers_per_round}, shuffle_stride={vp.shuffle_stride}, use_lwe={vp.use_lwe}")    
+    # Unsalted, so it shows the key schedule rather than the key any particular file uses
+    encryption_key, _ = derive_subkeys(seed_input.encode('utf-8'), vp, DEFAULT_MODE)
+    k = lattice_key(encryption_key, vp)
+    estimate = estimate_round_function(vp.n, vp.q)
+    print(f"Derived VEINN key with params: n={vp.n}, rounds={vp.rounds}, layers_per_round={vp.layers_per_round}, shuffle_stride={vp.shuffle_stride}, q={vp.q}")
+    print(f"Estimated security against known lattice attacks: {estimate['classical']} bits classical, {estimate['quantum']} bits quantum, capped at 256 by the key")
     return k
     
-def encrypt_with_pub(pubfile: str, file_type: str, message: Optional[str] = None, in_path: Optional[str] = None, vp: VeinnParams = VeinnParams(), seed_len: int = 32, nonce: Optional[bytes] = None, out_file: str = "enc_pub", mode: str = "cbc") -> str:
+def encrypt_with_pub(pubfile: str, file_type: str, message: Optional[str] = None, in_path: Optional[str] = None, vp: VeinnParams = VeinnParams(), seed_len: int = 32, nonce: Optional[bytes] = None, out_file: str = "enc_pub", mode: str = DEFAULT_MODE) -> str:
     """
-    Implements hybrid encryption using a lattice KEM (Kyber or VEINN Ring-LWE) + Veinn cipher.
-    
-    This follows the standard hybrid encryption pattern:
-    1. Generate ephemeral symmetric key
-    2. Encrypt symmetric key with recipient's public key (KEM)
-    3. Encrypt message with symmetric key (DEM)
-    4. Combine both ciphertexts with authentication
-    
+    Hybrid encryption: a lattice KEM (Kyber or VEINN Ring-LWE) wraps a fresh secret for the
+    lattice cipher.
+
     Args:
         pubfile (str): Recipient's public key file
         file_type (str): Output format (json/bin)
         message (str, optional): Text message to encrypt
         in_path (str, optional): File path to encrypt
-        vp (VeinnParams): Veinn cipher parameters
-        seed_len (int): Length of derived seed
+        vp (VeinnParams): Cipher parameters
+        seed_len (int): Accepted for compatibility; the KEM fixes the secret's length
         nonce (bytes, optional): Custom nonce for encryption
         out_file (str): Output file prefix
-    
+        mode (str): Chaining mode
+
     Returns:
         str: Path to encrypted output file
-    
-    Cryptographic principles:
-    - Hybrid encryption: Combines asymmetric KEM with symmetric DEM
-    - Kyber KEM: Post-quantum secure key encapsulation
-    - ISO 7816-4 padding: Standard padding scheme for block ciphers
-    - HMAC authentication: Ensures ciphertext integrity and authenticity
-    - Ephemeral keys: Fresh symmetric key for each encryption
     """
-    validate_params(vp)
+    validate_lattice_params(vp)
     validate_mode(mode)
     validate_file_type(file_type)
     validate_nonce(nonce)
     check_int_range("seed_len", seed_len, MIN_SEED_LEN, MAX_SEED_LEN)
+    warn_if_weak(vp)
 
-    # Load recipient's public key
     with open(pubfile, "r") as f:
         pub = json.load(f)
+    message_bytes = read_input(message, in_path)
 
-    # Prepare message data
-    if in_path:
-        with open(in_path, "rb") as f:
-            message_bytes = f.read()
-            
-    else:
-        if not message:
-            raise ValueError(f"{bcolors.FAIL}Message required for text mode{bcolors.ENDC}")
-        message_bytes = message.encode('utf-8')
+    # The KEM's shared secret is already uniform, so it needs no stretching
+    secret, kem_ciphertext = kem_encapsulate(pub)
+    return write_lattice_ciphertext(secret, message_bytes, vp, mode, nonce, file_type, out_file, kem_ciphertext, {"kem": pub.get("kem", "kyber")})
 
-    # Apply ISO 7816-4 padding to message for block cipher compatibility
-    message_bytes = pad_iso7816(message_bytes, vp.n * 2)
-    
-    # Generate random nonce if not provided
-    nonce = nonce or secrets.token_bytes(16)
-    
-    # Encapsulate ephemeral symmetric key using the KEM the public key belongs to
-    # This is the "KEM" part of hybrid encryption
-    ephemeral_seed, ct = kem_encapsulate(pub)
-
-    # Derive Veinn symmetric key from ephemeral seed
-    # This connects the KEM output to symmetric encryption
-    k = key_from_seed(ephemeral_seed, vp)
-    
-    # Split message into blocks for Veinn block cipher
-    blocks = [bytes_to_block(message_bytes[i:i + vp.n * 2], vp.n) for i in range(0, len(message_bytes), vp.n * 2)]
-    for b in blocks:
-        assert b.shape == (vp.n,)  # Verify block structure
-
-    # Encrypt each block using Veinn forward permutation
-    # This is the "DEM" (Data Encapsulation Mechanism) part
-    # Encrypt blocks using selected chaining mode
-    if mode == "cbc":
-        enc_blocks = encrypt_blocks_cbc(blocks, k, nonce, vp)
-    elif mode == "ctr":
-        enc_blocks = encrypt_blocks_ctr(blocks, k, nonce, vp)
-    elif mode == "cfb":
-        enc_blocks = encrypt_blocks_cfb(blocks, k, nonce, vp)
-    else:
-        enc_blocks = [permute_forward(b, k) for b in blocks]
-
-    # Store encryption metadata
-    metadata = {
-        "n": vp.n,
-        "rounds": vp.rounds,
-        "layers_per_round": vp.layers_per_round,
-        "shuffle_stride": vp.shuffle_stride,
-        "use_lwe": vp.use_lwe,
-        "q": vp.q,
-        "kem": pub.get("kem", "kyber"),
-        "chaining_mode": mode,  # Store the chaining mode
-        "bytes_per_number": vp.n * 2
-    }
-    
-    # Add timestamp for replay attack prevention
-    timestamp = time.time()
-    
-    # Authenticate the parameters, IV, timestamp, KEM ciphertext and ciphertext
-    hmac_value = compute_mac(ephemeral_seed, metadata, ct, nonce, timestamp, enc_blocks)
-    
-    # Write ciphertext with metadata
-    out_file = out_file + "." + file_type
-    write_ciphertext_with_iv(out_file, file_type, enc_blocks, metadata, ct, hmac_value, nonce, timestamp)
-    return out_file
-
-def decrypt_with_priv(keystore: Optional[str], privfile: Optional[str], encfile: str, passphrase: Optional[str], key_name: Optional[str], file_type: str, validity_window: int, out_path: str = "decrypted.txt"):
+def decrypt_with_priv(keystore: Optional[str], privfile: Optional[str], encfile: str, passphrase: Optional[str], key_name: Optional[str], file_type: str, validity_window: int, out_path: str = "decrypted.txt", vp_override: Optional[VeinnParams] = None):
     """
     Decrypts hybrid-encrypted ciphertext using private key.
     
@@ -279,6 +287,9 @@ def decrypt_with_priv(keystore: Optional[str], privfile: Optional[str], encfile:
         file_type (str): Ciphertext format (json/bin)
         validity_window (int): Maximum message age in seconds
         out_path (str): File to write the recovered bytes to
+        vp_override (VeinnParams, optional): Cipher parameters to use instead of the
+            file's. The HMAC still covers the file's own parameters, so it does not
+            vouch for the output when these differ from them.
     
     Cryptographic principles:
     - Hybrid decryption: Reverses KEM + DEM process
@@ -316,12 +327,16 @@ def decrypt_with_priv(keystore: Optional[str], privfile: Optional[str], encfile:
     # Decapsulate ephemeral symmetric key
     # This recovers the symmetric key used for message encryption
     ephemeral_seed = kem_decapsulate(privkey, enc_seed_bytes)
+
+    if check_format(metadata) == FORMAT_VERSION:
+        return read_lattice_ciphertext(ephemeral_seed, metadata, enc_seed_bytes, enc_blocks, hmac_value, iv, timestamp, out_path, vp_override)
     
+    # Files from before the lattice cipher
     # HMAC verification: nothing in the file is trusted until this passes
     verify_mac(hmac_value, ephemeral_seed, metadata, enc_seed_bytes, iv, timestamp, enc_blocks)
     
     # Reconstruct Veinn parameters from metadata
-    vp = VeinnParams(
+    vp = vp_override or VeinnParams(
         n=metadata["n"],
         rounds=metadata["rounds"],
         layers_per_round=metadata["layers_per_round"],
@@ -357,91 +372,41 @@ def decrypt_with_priv(keystore: Optional[str], privfile: Optional[str], encfile:
     
     return write_plaintext(dec_bytes, out_path)
 
-def encrypt_with_public_veinn(seed_input: str, file_type: str, message: Optional[str] = None, in_path: Optional[str] = None, vp: VeinnParams = VeinnParams(), out_file: str = "enc_pub_veinn.json", bytes_per_number: Optional[int] = None, nonce: Optional[bytes] = None, mode: str = "cbc") -> str:
+def encrypt_with_public_veinn(seed_input: str, file_type: str, message: Optional[str] = None, in_path: Optional[str] = None, vp: VeinnParams = VeinnParams(), out_file: str = "enc_pub_veinn.json", bytes_per_number: Optional[int] = None, nonce: Optional[bytes] = None, mode: str = DEFAULT_MODE) -> str:
     """
     Symmetric encryption using a seed shared between the parties.
 
     Anyone holding the seed can decrypt, so it must be kept secret and is never written
-    to the output files. A fresh random nonce makes each encryption of the same message
-    different, unless the caller supplies one.
+    to the output files. It may be human-chosen, so it is stretched with a salted KDF.
 
-        Args:
+    Args:
         seed_input: Secret seed string shared with the recipient
         file_type: Output format ("json" or "bin")
         message: Text message to encrypt (optional)
         in_path: Input file path (alternative to message)
-        vp: VEINN cipher parameters
+        vp: Cipher parameters
         out_file: Output file name prefix
-        mode: Operation mode (compatibility parameter)
-        bytes_per_number: Block size parameter (optional)
-        nonce: Optional nonce for additional randomness
-        
+        bytes_per_number: Accepted for compatibility; blocks are always 16-bit words
+        nonce: Optional nonce, unique per message under one seed
+        mode: Chaining mode
+
     Returns:
         Path to generated ciphertext file
     """
-    validate_params(vp)
+    validate_lattice_params(vp)
     validate_seed(seed_input)
     validate_mode(mode)
     validate_file_type(file_type)
     validate_nonce(nonce)
+    warn_if_weak(vp)
+    message_bytes = read_input(message, in_path)
 
-    # Convert seed to bytes for key derivation
-    seed = seed_input.encode('utf-8')
-    k = key_from_seed(seed, vp)
-    
-    # Prepare input data
-    if in_path:
-        with open(in_path, "rb") as f:
-            message_bytes = f.read()
-    else:
-        if not message:
-            raise ValueError(f"{bcolors.FAIL}Message required for text mode{bcolors.ENDC}")
-        message_bytes = message.encode('utf-8')
-    
-    # Pad and encrypt message
-    message_bytes = pad_iso7816(message_bytes, vp.n * 2)
-    nonce = nonce or secrets.token_bytes(16)
-    
-    # Split into blocks and encrypt
-    blocks = [bytes_to_block(message_bytes[i:i + vp.n * 2], vp.n) for i in range(0, len(message_bytes), vp.n * 2)]
-    for b in blocks:
-        assert b.shape == (vp.n,), f"Block shape mismatch: expected {(vp.n,)}, got {b.shape}"
-    
-    # Encrypt each block using Veinn forward permutation
-    # This is the "DEM" (Data Encapsulation Mechanism) part
-    # Encrypt blocks using selected chaining mode
-    if mode == "cbc":
-        enc_blocks = encrypt_blocks_cbc(blocks, k, nonce, vp)
-    elif mode == "ctr":
-        enc_blocks = encrypt_blocks_ctr(blocks, k, nonce, vp)
-    elif mode == "cfb":
-        enc_blocks = encrypt_blocks_cfb(blocks, k, nonce, vp)
-    else:
-        enc_blocks = [permute_forward(b, k) for b in blocks]
-    
-    # Package metadata
-    metadata = {
-        "n": vp.n,
-        "rounds": vp.rounds,
-        "layers_per_round": vp.layers_per_round,
-        "shuffle_stride": vp.shuffle_stride,
-        "use_lwe": vp.use_lwe,
-        "q": vp.q,
-        "chaining_mode": mode  # Store the chaining mode
-    }        
-   
-    # Add authenticity and replay protection
-    timestamp = time.time()
-    hmac_value = compute_mac(seed, metadata, b"", nonce, timestamp, enc_blocks)
-    
-    # Write encrypted data
-    out_file = out_file + "." + file_type
-    # The seed is the secret here, so it must never be written alongside the ciphertext
-    write_ciphertext_with_iv(out_file, file_type, enc_blocks, metadata, b"", hmac_value, nonce, timestamp)
-    print(f"Encrypted to {out_file}")
-    return out_file
+    kdf = new_kdf_params(secrets.token_bytes(SALT_BYTES))
+    output = write_lattice_ciphertext(stretch_seed(seed_input, kdf), message_bytes, vp, mode, nonce, file_type, out_file, b"", {"kdf": kdf})
+    print(f"Encrypted to {output}")
+    return output
 
-def decrypt_with_public_veinn(seed_input: str, file_type: str, enc_file: str, validity_window: int, out_path: str = "decrypted.txt"):
+def decrypt_with_public_veinn(seed_input: str, file_type: str, enc_file: str, validity_window: int, out_path: str = "decrypted.txt", vp_override: Optional[VeinnParams] = None):
     """
     Decryption using a shared secret seed.
     
@@ -460,6 +425,9 @@ def decrypt_with_public_veinn(seed_input: str, file_type: str, enc_file: str, va
         enc_file: Encrypted file path
         validity_window: Timestamp validity window in seconds
         out_path: File to write the recovered bytes to
+        vp_override: Cipher parameters to use instead of the file's. The HMAC still
+            covers the file's own parameters, so it does not vouch for the output when
+            these differ from them.
     """
     validate_seed(seed_input)
     validate_file_type(file_type)
@@ -473,12 +441,17 @@ def decrypt_with_public_veinn(seed_input: str, file_type: str, enc_file: str, va
     # Timestamp validation (replay protection)
     if not validate_timestamp(timestamp, validity_window):
         raise ValueError(f"{bcolors.FAIL}Timestamp outside validity window{bcolors.ENDC}")
+
+    if check_format(metadata) == FORMAT_VERSION:
+        master = stretch_seed(seed_input, metadata.get("kdf"))
+        return read_lattice_ciphertext(master, metadata, b"", enc_blocks, hmac_value, iv, timestamp, out_path, vp_override)
     
+    # Files from before the lattice cipher
     # HMAC verification (authenticity check)
     verify_mac(hmac_value, seed, metadata, b"", iv, timestamp, enc_blocks)
     
     # Reconstruct VEINN parameters and key
-    vp = VeinnParams(
+    vp = vp_override or VeinnParams(
         n=metadata["n"],
         rounds=metadata["rounds"],
         layers_per_round=metadata["layers_per_round"],
@@ -515,6 +488,9 @@ def write_ciphertext_with_iv(path: str, file_type: str, encrypted_blocks: list, 
                             enc_seed_bytes: bytes, hmac_value: str, iv: bytes, timestamp: float):
     """
     Enhanced serialization that includes IV/nonce for chained modes.
+
+    The two files only work as a pair, so both are finished under temporary names before
+    either appears. A failed or overlapping write cannot leave a mismatched or partial pair.
     """
     key = {
         "veinn_metadata": metadata,
@@ -525,21 +501,34 @@ def write_ciphertext_with_iv(path: str, file_type: str, encrypted_blocks: list, 
     }
     
     key_path = os.path.join(os.path.dirname(path), "key_" + os.path.basename(path))
-    with open(key_path, "w") as f:
-        json.dump(key, f)
+    directory = os.path.dirname(path) or "."
+    staged = []
+    def stage(mode):
+        file = tempfile.NamedTemporaryFile(mode, dir=directory, prefix=".veinn-", delete=False)
+        staged.append(file.name)
+        return file
 
-    if file_type == "json":
-        payload = {
-            "encrypted": [[int(x) for x in blk.tolist()] for blk in encrypted_blocks]
-        }
-        with open(path, "w") as f:
-            json.dump(payload, f)
-    elif file_type == "bin":
-        with open(path, "wb") as f:
-            f.write(b"VEINN")
-            f.write(len(encrypted_blocks).to_bytes(4, 'big'))
-            for blk in encrypted_blocks:
-                f.write(blk.tobytes())
+    try:
+        with stage("w") as f:
+            json.dump(key, f)
+        if file_type == "json":
+            payload = {
+                "encrypted": [[int(x) for x in blk.tolist()] for blk in encrypted_blocks]
+            }
+            with stage("w") as f:
+                json.dump(payload, f)
+        elif file_type == "bin":
+            with stage("wb") as f:
+                f.write(b"VEINN")
+                f.write(len(encrypted_blocks).to_bytes(4, 'big'))
+                for blk in encrypted_blocks:
+                    f.write(blk.astype("<u2").tobytes() if metadata.get("format") == FORMAT_VERSION else blk.tobytes())
+        os.replace(staged[1], path)
+        os.replace(staged[0], key_path)
+    finally:
+        for name in staged:
+            if os.path.exists(name):
+                os.remove(name)
 
 
 def read_ciphertext_with_iv(path: str, file_type: str):
@@ -569,8 +558,10 @@ def read_ciphertext_with_iv(path: str, file_type: str):
             n = metadata["n"]
             enc_blocks = []
             for _ in range(num_blocks):
-                block_data = f.read(n * 8)
-                block = np.frombuffer(block_data, dtype=np.int64)
+                if metadata.get("format") == FORMAT_VERSION:
+                    block = np.frombuffer(f.read(n * 2), dtype="<u2").astype(np.int64)
+                else:
+                    block = np.frombuffer(f.read(n * 8), dtype=np.int64)
                 enc_blocks.append(block)
     
     return metadata, enc_seed, enc_blocks, hmac_value, iv, timestamp, nonce

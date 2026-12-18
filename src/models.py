@@ -34,7 +34,8 @@ MAX_SEED_LEN = 1024
 MIN_NONCE_LEN = 16
 MAX_NONCE_LEN = 1024
 MAX_VALIDITY_WINDOW = 10 * 365 * 24 * 3600  # Seconds
-CHAINING_MODES = ("cbc", "ctr", "cfb", "ecb")
+CHAINING_MODES = ("tweak", "cbc", "ctr", "cfb", "ecb")
+DEFAULT_MODE = "tweak"
 FILE_TYPES = ("json", "bin")
 KEMS = ("kyber", "veinn")
 
@@ -46,21 +47,20 @@ class VeinnParams:
     """
     Core parameters for the VEINN cryptographic system.
     
-    The VEINN construction is a custom block cipher using:
-    - Large block sizes (n * 8 bytes) for post-quantum security
-    - Multiple rounds with coupling layers (inspired by neural network architectures)
-    - A Ring-LWR round function, so the data path rests on a lattice problem
-    - Ring-LWE pseudorandom function for key derivation
-    - Modular arithmetic over prime field for algebraic security
+    VEINN is a wide-block cipher built as an invertible neural network:
+    - Blocks of n 16-bit words, so ciphertext is the same size as plaintext
+    - Stacked additive coupling layers, with a fixed shuffle between rounds
+    - Coupling networks that are Ring-LWR samples: a secret ring multiplication, then rounding
+    - Security that reduces to decision Ring-LWR, as set out in docs/lattice-design.md
     """
-    n: int = 2048  # Number of words per block; a power of two from 8 to 32768, so x^n + 1 is cyclotomic
-    rounds: int = 15  # Number of cipher rounds, 1 to 256
-    layers_per_round: int = 15  # Coupling layers per round, 1 to 256
+    n: int = 2048  # Words per block, a power of two from 8 to 32768. The ring has dimension n / 2, so use n >= 1024
+    rounds: int = 2  # Cipher rounds, 1 to 256. Each ends with the shuffle
+    layers_per_round: int = 2  # Coupling layers per round, 1 to 256. Each is two Feistel steps; the proof needs four in total
     shuffle_stride: int = 15  # Permutation stride; odd, up to 32768, and not 1 mod n (the identity)
     use_lwe: bool = True  # Ring-LWE key derivation is mandatory; False is rejected
     valid: int = 3600  # Timestamp validity window in seconds, 1 to 10 years
     seed_len: int = 64  # Seed length in bytes, 32 to 1024
-    q: int = 2013265921  # Prime modulus, 65537 to 3037000493 (q = 1 mod 2n enables the NTT, others use exact multiplication)
+    q: int = 2013265921  # Prime modulus for the ring: 1 mod 65536 and at least 2^28
 
 
 # -----------------------------
